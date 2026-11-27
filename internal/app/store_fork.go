@@ -73,7 +73,8 @@ func (s *Store) ObserveFork(ctx context.Context, spec ForkSpec, expected ForkPro
 		o.ContainsPinned, o.ContainsValidated, o.MergeVerified = o.ContainsLatest, false, false
 	}
 	body := forkSnapshot(spec, next, o)
-	if p.Phase == "synced" && next.Phase == "synced" && next.Round == p.Round {
+	accountedAtTestedTarget := p.Phase == "accounted" && forkCommitProofMatches(p, true) && o.Target == p.ValidatedBase
+	if next.Round == p.Round && next.Phase == p.Phase && (p.Phase == "synced" || accountedAtTestedTarget) {
 		body, err = completedForkSnapshot(ctx, tx, spec.Key(), body)
 		if err != nil {
 			return err

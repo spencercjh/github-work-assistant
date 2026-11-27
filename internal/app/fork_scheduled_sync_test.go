@@ -151,11 +151,25 @@ func TestPerCommitForkRejectsIntermediateRegressionAndGatesMerge(t *testing.T) {
 	success := map[string]any{"name": f.Validation.RequiredTargetCheck, "app": map[string]any{"id": float64(f.Validation.CheckAppID)},
 		"id": float64(21), "head_sha": head, "status": "completed", "conclusion": "success", "external_id": proof.TargetCheck.ExternalID}
 	g.runs = []map[string]any{success}
+	schedule := ForkScheduleConfig{IntervalDays: 7, AnchorUTC: time.Now().UTC().Truncate(time.Second).Format(time.RFC3339), MaxFirstParentItems: 1}
+	s.Config.Forks[0].Schedule = &schedule
 	if _, err = s.CheckGitHubAction(t.Context(), check); err != nil {
-		t.Fatal("exact passing check refused", err)
+		t.Fatal("enabling the calendar invalidated the in-flight proof", err)
+	}
+	schedule.IntervalDays = 15
+	schedule.MaxFirstParentItems = 2
+	if _, err = s.CheckGitHubAction(t.Context(), check); err != nil {
+		t.Fatal("changing the calendar invalidated the bound GitHub check", err)
 	}
 	merge := syntheticCommit(t, g.repository, proof.Tree, g.target)
 	g.target, g.mergeCommit, g.merged, g.closed = merge, merge, true, true
+	tested, err := s.Store.ForkProgress(t.Context(), f.Key())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const prDiscussion = "Synthetic private PR body, outside the provenance section."
+	body := prDiscussion + "\n\n" + tested.ValidatedPRSection
+	g.prBody = &body
 	if err = s.Collect(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -166,12 +180,41 @@ func TestPerCommitForkRejectsIntermediateRegressionAndGatesMerge(t *testing.T) {
 		t.Fatal("advanced after a merge whose check was not successful")
 	}
 	success["conclusion"] = "success"
+	s.Config.Forks[0].Schedule = nil
 	if err = s.RecordWorkResult(t.Context(), report); err != nil {
-		t.Fatal(err)
+		t.Fatal("pausing the calendar invalidated completion of an already merged PR", err)
 	}
 	done, err := s.Store.ForkProgress(t.Context(), f.Key())
 	if err != nil || done.LastSuccess != second || done.TargetCheckRun != 21 {
 		t.Fatal(done, err)
+	}
+
+	snapshot, version, err := s.Store.Snapshot(t.Context(), f.Key())
+	if err != nil || !strings.Contains(string(snapshot), prDiscussion) {
+		t.Fatal("missing raw PR discussion before rollover", err)
+	}
+	g.upstream = syntheticCommit(t, g.repository, badTree, second)
+	if err = s.Collect(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	in, _ = currentForkInput(t, s)
+	if _, err = s.StartForkBatch(t.Context(), ForkBatchInput{WorkInput: in, Count: 1, Reason: "Select next verified range."}); err != nil {
+		t.Fatal(err)
+	}
+	archive, err := s.Store.Meta(t.Context(), "fork-commit-archive:"+hash([]byte(f.Key()+":"+done.Round)), "")
+	var saved struct {
+		Progress     ForkProgress
+		EvidenceHash string `json:"evidence_hash"`
+		Snapshot     json.RawMessage
+		PR           int
+		Head         string
+		Base         string
+		Merge        string
+	}
+	if err != nil || json.Unmarshal([]byte(archive), &saved) != nil || len(saved.Snapshot) != 0 ||
+		strings.Contains(archive, prDiscussion) || !forkCommitProofMatches(saved.Progress, false) ||
+		saved.EvidenceHash != version || saved.PR != 1 || saved.Head != proof.Head || saved.Base != proof.Base || saved.Merge != merge {
+		t.Fatal("archive did not preserve only the proof and required metadata", saved, err)
 	}
 }
 
@@ -287,8 +330,24 @@ func TestScheduledForkPinsWindowAcrossConcurrentCollectorsAndRestart(t *testing.
 		}
 	}
 	account(first)
+	_, beforeAccountRefresh, err := s.Store.Snapshot(ctx, f.Key())
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeEvents, err := s.Store.Events(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err = s.collectFork(ctx, f); err != nil {
 		t.Fatal(err)
+	}
+	_, afterAccountRefresh, err := s.Store.Snapshot(ctx, f.Key())
+	if err != nil || afterAccountRefresh != beforeAccountRefresh {
+		t.Fatal("accounted collector refresh replaced the completion evidence", err)
+	}
+	afterEvents, err := s.Store.Events(ctx, false)
+	if err != nil || len(afterEvents) != len(beforeEvents) {
+		t.Fatal("accounted collector refresh emitted a duplicate event", err)
 	}
 	if err = s.advanceForkSchedule(ctx, f, later); err != nil {
 		t.Fatal(err)
@@ -304,6 +363,16 @@ func TestScheduledForkPinsWindowAcrossConcurrentCollectorsAndRestart(t *testing.
 		t.Fatal("lost archived proof", err)
 	}
 	account(second)
+	testedTarget := g.target
+	g.target = first
+	if err = s.collectFork(ctx, f); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.advanceForkSchedule(ctx, f, later); err == nil || !strings.Contains(err.Error(), "last verified no-change baseline") {
+		t.Fatal("advanced after the target lost the tested baseline", err)
+	}
+	targetTree := fixtureGit(t, g.repository, "", "rev-parse", testedTarget+"^{tree}")
+	g.target = syntheticCommit(t, g.repository, targetTree, testedTarget)
 	if err = s.collectFork(ctx, f); err != nil {
 		t.Fatal(err)
 	}
@@ -320,6 +389,53 @@ func TestScheduledForkPinsWindowAcrossConcurrentCollectorsAndRestart(t *testing.
 	p, err = s.Store.ForkProgress(ctx, f.Key())
 	if err != nil || p.Upstream != third || p.LastSuccess != second || p.ScheduleWindow.Slot != anchor.Add(21*24*time.Hour).Unix() {
 		t.Fatal("missed slots should coalesce to one new window", p, err)
+	}
+}
+
+func TestScheduledForkStartsAfterManualObservation(t *testing.T) {
+	s, g, f := perCommitFixture(t)
+	ctx := t.Context()
+	if err := s.Collect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.Store.ForkProgress(ctx, f.Key())
+	if err != nil || before.Phase != "awaiting-batch" || before.Round == "" {
+		t.Fatal(before, err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	f.Schedule = &ForkScheduleConfig{IntervalDays: 7, AnchorUTC: now.Format(time.RFC3339), MaxFirstParentItems: 1}
+	s.Config.Forks[0] = f
+	if err = s.Collect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	after, err := s.Store.ForkProgress(ctx, f.Key())
+	if err != nil || after.Phase != "working" || after.Round == before.Round ||
+		after.ScheduleWindow == nil || after.ScheduleWindow.Slot != now.Unix() ||
+		after.BatchAfter != f.StartAfter || after.Upstream != g.upstream || after.LastSuccess != "" {
+		t.Fatal("enabling the schedule left the manual placeholder in place", after, err)
+	}
+}
+
+func TestScheduledForkResumesRetiredManualBatchWithoutChangingScope(t *testing.T) {
+	s, g, f := perCommitFixture(t)
+	ctx := t.Context()
+	in, before, _ := beginPerCommitBatch(t, s, g, 1)
+	tree := fixtureGit(t, g.repository, "", "rev-parse", g.upstream+"^{tree}")
+	g.upstream = syntheticCommit(t, g.repository, tree, g.upstream)
+	f.Schedule = &ForkScheduleConfig{IntervalDays: 7, AnchorUTC: time.Now().UTC().Add(time.Hour).Truncate(time.Second).Format(time.RFC3339), MaxFirstParentItems: 2}
+	s.Config.Forks[0] = f
+	if _, err := s.RestartFork(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Collect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	after, err := s.Store.ForkProgress(ctx, f.Key())
+	if err != nil || after.Phase != "working" || after.Round == before.Round ||
+		after.ScheduleWindow != nil || after.LastSuccess != "" || after.BatchAfter != before.BatchAfter ||
+		!slices.Equal(after.BatchSources, before.BatchSources) {
+		t.Fatal("retry changed the manual source range or consumed a scheduled slot", after, err)
 	}
 }
 
@@ -402,6 +518,15 @@ func TestScheduledForkClosesAnEmptyDueSlotWithoutCreatingWork(t *testing.T) {
 	if err != nil || p.Round != "" || p.ScheduleWindow.Through != f.StartAfter {
 		t.Fatal("new commits reopened the consumed slot", p, err)
 	}
+	s.Config.Forks[0].Schedule = nil
+	if err = s.Collect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	p, err = s.Store.ForkProgress(ctx, f.Key())
+	if err != nil || p.Phase != "awaiting-batch" || p.Round == "" || p.ScheduleWindow == nil || !p.ScheduleWindow.Closed {
+		t.Fatal("a closed slot blocked manual work after pausing the schedule", p, err)
+	}
+	s.Config.Forks[0] = f
 	if err = s.advanceForkSchedule(ctx, f, now.Add(15*24*time.Hour)); err != nil {
 		t.Fatal(err)
 	}

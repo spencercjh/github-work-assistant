@@ -120,6 +120,12 @@ func (s *Service) testForkCommits(ctx context.Context, policy *ForkCommitPolicy,
 	return proof, tree, nil
 }
 
+func forkAccountedTargetMatches(p ForkProgress, facts map[string]any) bool {
+	// The completion snapshot may predate the collector's ancestry check.
+	// The exact tested target itself already establishes containment.
+	return forkCommitProofMatches(p, true) && (facts["target_sha"] == p.ValidatedBase || facts["contains_validated"] == true)
+}
+
 // The progress and validation attempt carry the shared base, guide/policy
 // version, full mapping digest and complete log digest for every step.
 func forkCommitProofMatches(p ForkProgress, allSkipped bool) bool {

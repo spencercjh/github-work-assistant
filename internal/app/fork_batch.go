@@ -104,7 +104,7 @@ func (s *Service) StartForkBatch(ctx context.Context, in ForkBatchInput) (ForkPr
 	} else if in.After != "" && in.After != after {
 		return p, errors.New("batch must resume after the configured baseline, verified cursor or unfinished baseline")
 	}
-	if f.Validation != nil && (queueValidationRunning(p) || (p.Phase == "accounted" && (facts["contains_validated"] != true || !forkCommitProofMatches(p, true)))) {
+	if f.Validation != nil && (queueValidationRunning(p) || (p.Phase == "accounted" && !forkAccountedTargetMatches(p, facts))) {
 		return p, errors.New("finish running validation or reconcile the last verified no-change target before retrying")
 	}
 	if p.Phase == "synced" && p.SyncMode == adaptedBatches && (pull["merged"] != true || facts["merge_verified"] != true || !validForkProofHead(p)) {
@@ -230,10 +230,20 @@ func (s *Store) StartForkBatch(ctx context.Context, f ForkSpec, expected, next F
 		if err = tx.QueryRowContext(ctx, `SELECT body FROM ghraft_snapshots WHERE resource_key=?`, f.Key()).Scan(&body); err != nil {
 			return err
 		}
+		var snapshot Snapshot
+		if err = json.Unmarshal([]byte(body), &snapshot); err != nil {
+			return err
+		}
+		// Keep the verified identities and evidence digest within permanent
+		// metadata. Raw PR content follows normal snapshot/event retention.
 		proof := struct {
-			Progress ForkProgress    `json:"progress"`
-			Snapshot json.RawMessage `json:"snapshot"`
-		}{p, json.RawMessage(body)}
+			Progress     ForkProgress `json:"progress"`
+			EvidenceHash string       `json:"evidence_hash"`
+			PR           int          `json:"pr"`
+			Head         string       `json:"head"`
+			Base         string       `json:"base"`
+			Merge        string       `json:"merge"`
+		}{p, current, p.PR, p.ValidatedHead, p.ValidatedBase, str(snapshot.Objects["fork"]["merge_commit_sha"])}
 		if err = tx.Upsert(ctx, &metaRecord{"fork-commit-archive:" + hash([]byte(f.Key()+":"+p.Round)), string(canonical(proof))}, []string{"name"}, nil); err != nil {
 			return err
 		}

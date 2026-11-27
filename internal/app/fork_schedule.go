@@ -110,12 +110,15 @@ func (s *Service) advanceForkSchedule(ctx context.Context, f ForkSpec, now time.
 	if p.SpecVersion != f.Version() {
 		return ErrStaleWork
 	}
-	if p.Round != "" && p.Phase != "synced" && p.Phase != "accounted" && p.Phase != "restart" {
+	switch p.Phase {
+	case "scheduled", "awaiting-batch", "synced", "accounted", "restart":
+	default:
 		return nil
 	}
 	window := p.ScheduleWindow
+	restart := p.Phase == "restart"
 	slot := f.Schedule.dueSlot(now.Unix())
-	if !forkWindowActive(p) && (slot == 0 || (window != nil && slot <= window.Slot)) {
+	if !restart && !forkWindowActive(p) && (slot == 0 || (window != nil && slot <= window.Slot)) {
 		return nil
 	}
 
@@ -134,22 +137,23 @@ func (s *Service) advanceForkSchedule(ctx context.Context, f ForkSpec, now time.
 	if p.Phase == "synced" && (pull["merged"] != true || facts["merge_verified"] != true || !validForkProofHead(p)) {
 		return errors.New("previous scheduled merge no longer matches its proof")
 	}
-	if p.Phase == "accounted" && (facts["contains_validated"] != true || !forkCommitProofMatches(p, true)) {
+	if p.Phase == "accounted" && !forkAccountedTargetMatches(p, facts) {
 		return errors.New("target no longer contains the last verified no-change baseline")
 	}
-	if p.Phase == "restart" && (!forkWindowActive(p) ||
-		(pull["state"] != "closed" || pull["merged"] != false) && !unpublishedForkBatch(p, facts, pull)) {
-		return errors.New("scheduled batch restart requires an unpublished or closed, unmerged batch and its original window")
+	if restart && (pull["state"] != "closed" || pull["merged"] != false) && !unpublishedForkBatch(p, facts, pull) {
+		return errors.New("scheduled batch restart requires an unpublished or closed, unmerged batch")
 	}
 	after := p.LastSuccess
 	if after == "" {
 		after = f.StartAfter
 	}
-	if !forkWindowActive(p) {
+	if restart {
+		after = p.BatchAfter
+	} else if !forkWindowActive(p) {
 		window = &ForkScheduleWindow{Slot: slot, After: after, Through: p.ObservedUpstream,
 			BatchSize: f.Schedule.MaxFirstParentItems, Policy: hash(canonical(f.Schedule))}
 	}
-	if after == window.Through {
+	if !restart && after == window.Through {
 		// Preserve the completed round and its snapshot. Advancing the calendar
 		// is bookkeeping and does not need another work notification.
 		closed := *window
@@ -159,13 +163,16 @@ func (s *Service) advanceForkSchedule(ctx context.Context, f ForkSpec, now time.
 		return s.Store.StartForkBatch(ctx, f, p, next, ForkObservation{}, version)
 	}
 
-	count, through := window.BatchSize, window.Through
-	if p.Phase == "restart" {
-		// Reproduce exactly the same source slice even if the live policy or
-		// source changes while the previous PR is being retired.
-		count, through = len(p.BatchCommits), p.Upstream
+	var count int
+	var through, reason string
+	if restart {
+		// Retry the original source slice even if it started manually before
+		// scheduling was enabled. Do not consume a slot for that manual batch.
+		count, through, reason = len(p.BatchCommits), p.Upstream, p.BatchReason
+	} else {
+		count, through = window.BatchSize, window.Through
+		reason = "Scheduled upstream window " + time.Unix(window.Slot, 0).UTC().Format(time.RFC3339)
 	}
-	reason := "Scheduled upstream window " + time.Unix(window.Slot, 0).UTC().Format(time.RFC3339)
 	var next ForkProgress
 	var o ForkObservation
 	if err = withForkGitRepository(ctx, f, func(repo *forkGitRepository) error {
