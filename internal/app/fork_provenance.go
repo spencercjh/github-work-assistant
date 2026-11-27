@@ -27,8 +27,9 @@ const provenanceEnd = "<!-- upstream-provenance:end -->"
 const adaptedProvenanceInstruction = "Every adapted source commit must correspond to exactly one listed upstream commit, in mainline order, with one full-SHA Upstream-Commit trailer. Fill the external mapping_file for every batch item (ported, already-present, or not-applicable, with evidence). Never combine upstream changes into one commit or add unrelated/empty commits. Keep multiple ordered commits in one appropriately sized PR and test the batch once. test-worktree verifies the mapping and generates pr_body_file; include its entire provenance section in the PR description. Pass the actual proposed body using check-github-action --body-file for open-pr/edit-pr; use the authorized GitHub client and create a draft unless explicitly authorized otherwise. Tests and human review still decide semantic correctness."
 
 func prepareForkMapping(path string, p *ForkProgress) error {
-	rows := make([]ForkCommitMapping, len(p.BatchCommits))
-	for i, sha := range p.BatchCommits {
+	sources := forkMappingSources(p)
+	rows := make([]ForkCommitMapping, len(sources))
+	for i, sha := range sources {
 		rows[i].Upstream = sha
 	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
@@ -82,7 +83,15 @@ func validateForkMapping(ctx context.Context, f ForkSpec, p *ForkProgress, ws Wo
 	if err != nil {
 		return "", "", err
 	}
-	if len(rows) != len(p.BatchCommits) || len(rows) == 0 {
+	return validateForkMappingRows(ctx, f, p, ws, rows)
+}
+
+func validateForkMappingRows(ctx context.Context, f ForkSpec, p *ForkProgress, ws Workspace, rows []ForkCommitMapping) (string, string, error) {
+	sources := forkMappingSources(p)
+	if f.Validation != nil && len(p.BatchSources) == 0 {
+		return "", "", errors.New("per-commit validation requires an expanded source inventory")
+	}
+	if len(rows) != len(sources) || len(rows) == 0 {
 		return "", "", errors.New("mapping must account for every selected upstream commit")
 	}
 	// Linear parent chaining rejects merges, extra side history and unrelated
@@ -95,10 +104,14 @@ func validateForkMapping(ctx context.Context, f ForkSpec, p *ForkProgress, ws Wo
 	previous, index := p.InitialTarget, 0
 	var section strings.Builder
 	section.WriteString(provenanceStart + "\n### Upstream commits\n\n")
-	section.WriteString("Ordered oldest to newest along the upstream mainline. Skipped entries require review of the stated evidence.\n\n")
+	if f.Validation == nil {
+		section.WriteString("Ordered oldest to newest along the upstream mainline. Skipped entries require review of the stated evidence.\n\n")
+	} else {
+		section.WriteString("Sources appear in dependency order, including side commits before their mainline merge. Skipped entries require independent approval of the stated evidence.\n\n")
+	}
 	section.WriteString("| Date | Upstream commit | Subject | Result | Adapted commit | Evidence / adaptation |\n| --- | --- | --- | --- | --- | --- |\n")
 	for i, row := range rows {
-		if row.Upstream != p.BatchCommits[i] || !shaRE.MatchString(row.Upstream) {
+		if row.Upstream != sources[i] || !shaRE.MatchString(row.Upstream) {
 			return "", "", errors.New("mapping must retain the exact selected upstream order")
 		}
 		if strings.TrimSpace(row.Reason) == "" || len(row.Reason) > 1000 || strings.IndexFunc(row.Reason, unicode.IsControl) >= 0 {
@@ -138,7 +151,7 @@ func validateForkMapping(ctx context.Context, f ForkSpec, p *ForkProgress, ws Wo
 		}
 		fmt.Fprintf(&section, "| %s | [%s](https://github.com/%s/commit/%s) | %s | %s | %s | %s |\n", provenanceCell(parts[0]), row.Upstream, f.Upstream.Repo, row.Upstream, provenanceCell(parts[1]), row.Status, mapped, provenanceCell(row.Reason))
 	}
-	if index != len(commits) || index == 0 || previous != ws.Head {
+	if index != len(commits) || (index == 0 && f.Validation == nil) || previous != ws.Head {
 		return "", "", errors.New("all adapted commits must have a unique upstream mapping; no unrelated commits or empty batch")
 	}
 	section.WriteString(provenanceEnd)

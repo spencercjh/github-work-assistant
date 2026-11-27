@@ -254,7 +254,7 @@ func workCommand(ctx context.Context, svc *app.Service, command string, args []s
 	repository := f.String("repo", "", "Existing local clone with the authorized GitHub origin")
 	report := f.String("report", "", "Actual Raft report UUID")
 	reviewOnly := f.Bool("review-only", false, "Queued needs-decision waits only for human review; requires a tested published batch")
-	outcome := f.String("outcome", "", "investigated, changes-ready, needs-decision, waiting or merged")
+	outcome := f.String("outcome", "", "investigated, changes-ready, needs-decision, waiting, merged or accounted")
 	ref := f.String("ref", "", "Exact write branch for fork maintenance")
 	runID := f.Int64("run", 0, "Exact authorized CI workflow run ID")
 	runAttempt := f.Int("attempt", 0, "Failed CI run attempt authorized for retry")

@@ -12,12 +12,17 @@ import (
 
 var compareReadRE = regexp.MustCompile(`^repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/compare/[a-f0-9]{40}\.\.\.[a-f0-9]{40}\?per_page=1$`)
 var refReadRE = regexp.MustCompile(`^repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/git/(?:ref|matching-refs)/heads/(.+)$`)
+var branchRulesReadRE = regexp.MustCompile(`^repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/rules/branches/(.+)\?per_page=100$`)
 var commitReadRE = regexp.MustCompile(`^repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/git/commits/[a-f0-9]{40}$`)
 var pullsReadRE = regexp.MustCompile(`^repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pulls\?[^\s#]*$`)
 
 func validForkReadPath(path string) bool {
 	if (compareReadRE.MatchString(path) && !strings.Contains(strings.SplitN(path, "/compare/", 2)[0], "..")) || (commitReadRE.MatchString(path) && !strings.Contains(path, "..")) {
 		return true
+	}
+	if m := branchRulesReadRE.FindStringSubmatch(path); m != nil {
+		branch, err := url.PathUnescape(m[1])
+		return err == nil && validBranch(branch) && !strings.Contains(path, "..")
 	}
 	if m := refReadRE.FindStringSubmatch(path); m != nil {
 		branch, err := url.PathUnescape(m[1])
@@ -230,6 +235,12 @@ func (g GH) CollectFork(ctx context.Context, f ForkSpec, p ForkProgress) (ForkOb
 			historyMatches = squash || completedMerge || acceptedMerge
 		}
 		o.MergeVerified = mergeInTarget && historyMatches && tree == p.ValidatedTree
+	}
+	if p.Phase == "accounted" && forkCommitProofMatches(p, true) {
+		o.ContainsValidated, err = contains(p.ValidatedBase, o.Target)
+		if err != nil {
+			return o, err
+		}
 	}
 	// Pin all fetched facts to one target revision; CI/reviews are already
 	// protected against moving PR heads by the ordinary PR collector.

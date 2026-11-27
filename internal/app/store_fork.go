@@ -233,6 +233,9 @@ func (s *Store) saveForkProgress(ctx context.Context, key string, revision int64
 		completed := *v
 		completed.State, completed.FinishedAt = "passed", time.Now().Unix()
 		next.Validation = &completed
+		if len(next.BatchSources) > 0 && !forkCommitProofMatches(next, next.ValidatedHead == next.ValidatedBase) {
+			return errors.New("incomplete proof for the expanded source inventory")
+		}
 		next.NextAttempt = completed.FinishedAt + int64(forkTestFollowup.Seconds())
 	}
 	next.Revision = revision + 1

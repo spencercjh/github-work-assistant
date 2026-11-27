@@ -127,6 +127,9 @@ func checkArchivedForkProof(a, w WorkContext, in WorkInput, f ForkSpec) error {
 // integration. Ordinary execution still requires queueWorkAllowed. Exact grant,
 // archived proof and live merge checks below remain mandatory for restoration.
 func requireForkProofRecovery(w WorkContext, in WorkInput, f ForkSpec) error {
+	if f.Validation != nil {
+		return errors.New("historical aggregate proof recovery is unavailable for per-commit rules")
+	}
 	if err := requireForkExecution(w, in); err != nil {
 		return err
 	}

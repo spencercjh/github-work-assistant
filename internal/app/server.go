@@ -39,6 +39,14 @@ func (s *Service) Collect(ctx context.Context) error {
 	// Resolve generated PRs to their maintenance work before notification discovery.
 	for _, f := range s.Config.Forks {
 		err := s.collectFork(ctx, f)
+		if err == nil && f.Schedule != nil {
+			err = s.advanceForkSchedule(ctx, f, time.Now())
+			if errors.Is(err, ErrStaleWork) {
+				// Another writer won the snapshot CAS. The next poll will
+				// resume from the committed window/progress.
+				err = nil
+			}
+		}
 		message := ""
 		if err != nil {
 			message = err.Error()

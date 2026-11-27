@@ -97,10 +97,14 @@ func (p RepositoryPolicy) validate() error {
 	if p.Mode == "local-edit" && len(p.TestCommands) == 0 {
 		return errors.New("local-edit requires project test commands")
 	}
-	if len(p.TestCommands) > 16 {
+	return validateTestCommands(p.TestCommands)
+}
+
+func validateTestCommands(commands [][]string) error {
+	if len(commands) > 16 {
 		return errors.New("too many test commands")
 	}
-	for _, argv := range p.TestCommands {
+	for _, argv := range commands {
 		if len(argv) == 0 || len(argv) > 64 || argv[0] == "" {
 			return errors.New("invalid test command argv")
 		}
