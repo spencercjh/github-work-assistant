@@ -204,7 +204,7 @@ func (s *Service) verifyForkWorkspace(ctx context.Context, w WorkContext, in Wor
 		workspace.MappingFile = metadata + ".commits.json"
 		instruction := adaptedProvenanceInstruction
 		if f.Validation != nil {
-			instruction = perCommitInstruction
+			instruction = forkCommitInstruction(p.Queue != nil)
 		}
 		workspace.Verification = "Adapted source retains the initial target. " + instruction
 	}
@@ -467,7 +467,7 @@ func (s *Service) TestWorkspace(ctx context.Context, in WorkInput) (result Works
 		return result, err
 	}
 	result.Passed, result.Commits = true, commits
-	if commits != nil && result.Head != result.Base && !f.Validation.NativeCI {
+	if commits != nil && result.Head != result.Base && !f.Validation.NativeCI && forkTargetBranch(f, p) == f.Target.Branch {
 		check := forkTargetCheck(f, p)
 		result.TargetCheck = &check
 	}
@@ -543,7 +543,7 @@ func forkTestSnapshot(w WorkContext) []byte {
 		}
 		// Snapshot and progress are read separately. Do not project a newer
 		// observation over an older snapshot during concurrent collection.
-		if entry["evidence"] != hash(canonical(batch.Observation)) {
+		if entry["evidence"] != queueObservationEvidence(batch.Progress, batch.Observation) {
 			return w.Snapshot
 		}
 		var observation ForkObservation
@@ -563,7 +563,7 @@ func forkTestSnapshot(w WorkContext) []byte {
 		if pull["mergeable"] == true && pull["conflict_status"] == "clean" && slices.Contains([]string{"clean", "unstable", "blocked", "has_hooks"}, str(pull["mergeable_state"])) {
 			delete(pull, "mergeable_state")
 		}
-		entry["evidence"] = hash(canonical(observation))
+		entry["evidence"] = queueObservationEvidence(batch.Progress, observation)
 	}
 	return canonical(snapshot)
 }

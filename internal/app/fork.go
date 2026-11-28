@@ -279,11 +279,7 @@ func (d WorkDefinition) Guide(c Config) (RepositoryGuide, error) {
 			if d.Fork.Validation == nil {
 				g.Text += "\n\n" + adaptedProvenanceInstruction
 			} else {
-				instruction := perCommitInstruction
-				if d.Fork.Queue != nil {
-					instruction = strings.Replace(instruction, "Use a draft unless publication as ready is authorized.", "Create each sync PR as ready for review.", 1)
-				}
-				g.Text += "\n\n" + instruction
+				g.Text += "\n\n" + forkCommitInstruction(d.Fork.Queue != nil)
 				if len(d.Fork.Validation.TestCommands) > 0 {
 					g.TestCommands = d.Fork.Validation.TestCommands
 				}

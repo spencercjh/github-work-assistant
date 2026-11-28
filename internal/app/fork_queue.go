@@ -205,8 +205,17 @@ func queueSnapshot(p ForkProgress, objects Objects) {
 	objects["fork-queue"] = map[string]any{"selected_batch": p.BatchID, "head_batch": queueHead(p), "prepared_through": p.Queue.PreparedThrough, "merged_through": p.Queue.MergedThrough, "unfinished": queueUnfinished(p)}
 	for _, b := range p.Queue.Batches {
 		x := b.Progress
-		objects["queue:"+x.BatchID] = map[string]any{"batch_id": x.BatchID, "round": x.Round, "phase": x.Phase, "parent_batch": x.ParentBatch, "parent_head": x.ParentHead, "target_branch": x.TargetBranch, "source_after": x.BatchAfter, "source_end": x.Upstream, "head": b.Observation.SyncHead, "pr": x.PR, "stale": x.QueueStale, "created_at": x.CreatedAt, "ready_at": x.ReadyAt, "merged_at": x.MergedAt, "evidence": hash(canonical(b.Observation))}
+		objects["queue:"+x.BatchID] = map[string]any{"batch_id": x.BatchID, "round": x.Round, "phase": x.Phase, "parent_batch": x.ParentBatch, "parent_head": x.ParentHead, "target_branch": x.TargetBranch, "source_after": x.BatchAfter, "source_end": x.Upstream, "head": b.Observation.SyncHead, "pr": x.PR, "stale": x.QueueStale, "created_at": x.CreatedAt, "ready_at": x.ReadyAt, "merged_at": x.MergedAt, "evidence": queueObservationEvidence(x, b.Observation)}
 	}
+}
+
+func queueObservationEvidence(p ForkProgress, o ForkObservation) string {
+	if len(p.BatchSources) > 0 {
+		// The source range is pinned. Live upstream progress drives future
+		// selection and cannot change the evidence for an existing batch.
+		o.Upstream, o.ContainsLatest = "", false
+	}
+	return hash(canonical(o))
 }
 
 // Read all pending batches before a write. A missing response is an error, never
@@ -685,7 +694,7 @@ func queueMetrics(p ForkProgress, now int64) map[string]any {
 	oldest := int64(0)
 	for _, b := range p.Queue.Batches {
 		x := b.Progress
-		if x.Phase != "synced" && x.CreatedAt > 0 && (oldest == 0 || x.CreatedAt < oldest) {
+		if !queueBatchFinished(x) && x.CreatedAt > 0 && (oldest == 0 || x.CreatedAt < oldest) {
 			oldest = x.CreatedAt
 		}
 		r := map[string]any{"batch_id": x.BatchID, "phase": x.Phase, "pr": x.PR}

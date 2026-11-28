@@ -113,7 +113,9 @@ func (s *Service) advanceForkSchedule(ctx context.Context, f ForkSpec, now time.
 	if p.SpecVersion != f.Version() {
 		return ErrStaleWork
 	}
-	if f.Queue != nil {
+	// A retired serial round still owns its source range. Retry it on the
+	// existing serial path before the queue starts issuing successors.
+	if f.Queue != nil && (p.Queue != nil || p.Phase != "restart") {
 		return s.advanceForkQueueSchedule(ctx, f, p, now)
 	}
 	switch p.Phase {
@@ -140,11 +142,8 @@ func (s *Service) advanceForkSchedule(ctx context.Context, f ForkSpec, now time.
 	if facts["round"] != p.Round {
 		return ErrStaleWork
 	}
-	if p.Phase == "synced" && (pull["merged"] != true || facts["merge_verified"] != true || !validForkProofHead(p)) {
-		return errors.New("previous scheduled merge no longer matches its proof")
-	}
-	if p.Phase == "accounted" && !forkAccountedTargetMatches(p, facts) {
-		return errors.New("target no longer contains the last verified no-change baseline")
+	if err := checkScheduledForkCompletion(p, snapshot); err != nil {
+		return err
 	}
 	if restart && (pull["state"] != "closed" || pull["merged"] != false) && !unpublishedForkBatch(p, facts, pull) {
 		return errors.New("scheduled batch restart requires an unpublished or closed, unmerged batch")
@@ -215,6 +214,11 @@ func (s *Service) advanceForkQueueSchedule(ctx context.Context, f ForkSpec, p Fo
 	if snapshot.Objects["fork"]["round"] != p.Round {
 		return ErrStaleWork
 	}
+	if p.Queue == nil {
+		if err := checkScheduledForkCompletion(p, snapshot); err != nil {
+			return err
+		}
+	}
 	guide, err := (WorkDefinition{Key: f.Key(), Fork: &f}).Guide(s.Config)
 	if err != nil {
 		return err
@@ -249,4 +253,15 @@ func (s *Service) advanceForkQueueSchedule(ctx context.Context, f ForkSpec, p Fo
 		return err
 	}
 	return s.Store.StartForkBatch(ctx, f, p, next, observation, version)
+}
+
+func checkScheduledForkCompletion(p ForkProgress, snapshot Snapshot) error {
+	facts, pull := snapshot.Objects["fork"], snapshot.Objects["pull"]
+	if p.Phase == "synced" && (pull["merged"] != true || facts["merge_verified"] != true || !validForkProofHead(p)) {
+		return errors.New("previous scheduled merge no longer matches its proof")
+	}
+	if p.Phase == "accounted" && !forkAccountedTargetMatches(p, facts) {
+		return errors.New("target no longer contains the last verified no-change baseline")
+	}
+	return nil
 }
