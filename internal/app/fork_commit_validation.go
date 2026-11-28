@@ -21,6 +21,7 @@ type ForkCommitPolicy struct {
 	TestCommands        [][]string         `json:"test_commands,omitempty"`
 	RequiredTargetCheck string             `json:"required_target_check"`
 	CheckAppID          int64              `json:"check_app_id"`
+	NativeCI            bool               `json:"native_ci,omitempty"`
 	SkipApprovals       []ForkSkipApproval `json:"skip_approvals,omitempty"`
 }
 

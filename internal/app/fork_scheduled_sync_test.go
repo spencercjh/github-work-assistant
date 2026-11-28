@@ -485,6 +485,21 @@ func TestForkTargetGateUsesExactRulesAndLatestAppCheck(t *testing.T) {
 			}
 		})
 	}
+	unbound := row(1, 427, "success", "")
+	data[checkPath] = []any{map[string]any{"check_runs": []any{unbound}}}
+	writeFixture(t, fixture, data)
+	if _, err := g.checkForkTargetResult(ctx, f, want); err == nil {
+		t.Fatal("custom check accepted ordinary unbound CI")
+	}
+	f.Validation.NativeCI = true
+	if id, err := g.checkForkTargetResult(ctx, f, want); id != 1 || err != nil {
+		t.Fatal("native CI mode rejected the current named check from the pinned app", id, err)
+	}
+	data[checkPath] = []any{map[string]any{"check_runs": []any{unbound, row(2, 427, "skipped", "")}}}
+	writeFixture(t, fixture, data)
+	if _, err := g.checkForkTargetResult(ctx, f, want); err == nil {
+		t.Fatal("native CI mode accepted a skipped latest run")
+	}
 	obj(obj(rules[1])["parameters"])["strict_required_status_checks_policy"] = false
 	writeFixture(t, fixture, data)
 	if err := g.checkForkTargetRules(ctx, f); err == nil {

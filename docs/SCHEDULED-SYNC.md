@@ -32,7 +32,7 @@
 ```
 
 - `start_after` 是上游第一父链上的排除边界。首次核验完成前，`last_success_upstream_sha` 为空。分支关系、起点和验证模式属于规则身份，调整这些字段时使用新规则 ID。
-- `anchor_utc` 使用整秒 UTC 时间。周期为 1 至 365 天，例如每周 7 天、每 15 天一次。每个 PR 可选 1 至 50 个第一父链条目。逐提交模式按串行批次运行。
+- `anchor_utc` 使用整秒 UTC 时间。周期为 1 至 365 天，例如每周 7 天、每 15 天一次。每个 PR 可选 1 至 50 个第一父链条目。配置 `queue.max_open_prs` 后，已通过逐提交验证并等待人工的 Ready PR 可以与后续 PR 同时打开。维护规则仍一次验证一个批次。[待审队列](FORK-QUEUE.md)
 - `test_commands` 可针对规则覆盖仓库测试命令。维护者从可信环境提供回归入口，覆盖目标分支需要保留的行为。超时覆盖整次验证，默认 15 分钟，最大 120 分钟。候选代码在独立工作树运行，运行环境应隔离服务凭据。
 - 初次试点可省略 `schedule`，从已配置的起点手工运行 `start-sync-batch`。已有手工批次时，先完成该批次，再由例行采集开启到期窗口。尚未手工开批时，启用周期后由例行采集选取首批。目标分支和规则集由仓库维护者建立。
 
@@ -43,6 +43,8 @@
 必需检查由目标仓库信任的 GitHub App 发布。App 持有独立的检查写权限，由仓库维护者运行在候选代码权限之外。接入时让 App 从可信的验证结果读取 `target_check`，核对当前 PR 的仓库、源分支、目标分支、head、实时目标 SHA 和预计合入树。按维护者的策略验证每项来源、跳过审批和回归证据。随后在候选 head 上发布名称匹配的 Check Run，将 `target_check.external_id` 原样填入 `external_id`。该值绑定仓库、分支、head、目标、文件树、指引版本和来源清单摘要。PR 正文提供审阅材料，检查发布端从受信验证端取得证据。[GitHub Check Runs 接口](https://docs.github.com/en/rest/checks/runs)
 
 使用该 App 发布的统一检查作为分支门槛。必需的子作业缺失、跳过、失败或已过期时，统一检查应返回失败。GitHub 的通用必需检查会接受 `skipped` 和 `neutral`，助手在合入预检和合入登记时只接受指定 App 最近一次完成且 `conclusion=success` 的精确匹配结果。[GitHub 必需检查语义](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)
+
+沿用仓库现有 CI 时，设置 `validation.native_ci: true`，并填写该 CI 的检查名称和 App ID。GitHub 按规则集验证评审和 CI，助手另行保存逐提交证明。此模式要求对应 App 最近一次检查在当前测试 head 上完成且成功，GitHub 检查本身只证明 CI 结果。队列重建或切换 PR 目标后，需在当前 head 和目标上重新触发 CI。
 
 ## 开批和移植
 

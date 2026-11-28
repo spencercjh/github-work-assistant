@@ -467,7 +467,7 @@ func (s *Service) TestWorkspace(ctx context.Context, in WorkInput) (result Works
 		return result, err
 	}
 	result.Passed, result.Commits = true, commits
-	if commits != nil && result.Head != result.Base {
+	if commits != nil && result.Head != result.Base && !f.Validation.NativeCI {
 		check := forkTargetCheck(f, p)
 		result.TargetCheck = &check
 	}

@@ -227,6 +227,15 @@ func (s *Service) recordForkResult(ctx context.Context, w WorkContext, in WorkRe
 		if mapping, _, err := validateForkMapping(ctx, f, &p, local); err != nil || mapping != p.ValidatedMapping {
 			return errors.New("the no-change mapping differs from the independently reviewed proof")
 		}
+		if p.Queue != nil {
+			if queueHead(p) != p.BatchID || p.ParentBatch != "" || p.TargetBranch != f.Target.Branch {
+				return errors.New("no-change completion requires the first unfinished batch on the integration branch")
+			}
+			p.Queue.MergedThrough, p.Queue.MergedTarget = p.Upstream, p.ValidatedBase
+			if queueIndex(p, p.BatchID) == len(p.Queue.Batches)-1 {
+				p.Queue.PreparedThrough = p.Upstream
+			}
+		}
 		p.LastSuccess, p.Phase, p.NextAttempt = p.Upstream, "accounted", 0
 	case "merged":
 		pull, facts := snapshot.Objects["pull"], forkFacts(w)
@@ -262,6 +271,9 @@ func (s *Service) recordForkResult(ctx context.Context, w WorkContext, in WorkRe
 		if p.Queue != nil {
 			if snapshot.Objects["pull"]["base"] != p.TargetBranch || queueRemoteFailure(snapshot.Objects) {
 				return errors.New("review-ready requires the intended PR base and no failed checks")
+			}
+			if f.Validation != nil && snapshot.Objects["pull"]["draft"] != false {
+				return errors.New("per-commit queue requires a ready-for-review PR")
 			}
 			if p.ReadyAt == 0 {
 				p.ReadyAt = time.Now().Unix()

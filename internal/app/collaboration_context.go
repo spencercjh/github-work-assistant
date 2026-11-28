@@ -63,7 +63,7 @@ func (s *Service) WorkContextFor(ctx context.Context, event, batch, task string)
 	selected := *w.Fork
 	b := selected.Queue.Batches[i]
 	p := cloneForkProgress(b.Progress)
-	p.Revision, p.Queue = selected.Revision, selected.Queue
+	p.Revision, p.Queue, p.ScheduleWindow = selected.Revision, selected.Queue, selected.ScheduleWindow
 	w.Fork = &p
 	spec, _ := s.Config.Fork(w.Event.Key)
 	w.Snapshot = forkSnapshot(spec, p, b.Observation)

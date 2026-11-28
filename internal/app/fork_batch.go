@@ -225,7 +225,18 @@ func (s *Store) StartForkBatch(ctx context.Context, f ForkSpec, expected, next F
 	if p.Revision != expected.Revision || p.Round != expected.Round || p.SpecVersion != next.SpecVersion || (version != "" && version != current) {
 		return ErrStaleWork
 	}
-	if f.Validation != nil && p.Round != "" && next.Round != p.Round && (p.Phase == "synced" || p.Phase == "accounted") {
+	// Pinning or consuming a calendar slot without selecting a batch must not
+	// replace the observed PR or create a work event.
+	if next.Round == p.Round && f.Schedule != nil && next.ScheduleWindow != nil && o.Target == "" &&
+		!reflect.DeepEqual(p.ScheduleWindow, next.ScheduleWindow) {
+		p.ScheduleWindow = next.ScheduleWindow
+		p.Revision++
+		if err = writeForkProgress(ctx, tx, f.Key(), p); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	if f.Validation != nil && p.Queue == nil && p.Round != "" && next.Round != p.Round && queueBatchFinished(p) {
 		var body string
 		if err = tx.QueryRowContext(ctx, `SELECT body FROM ghraft_snapshots WHERE resource_key=?`, f.Key()).Scan(&body); err != nil {
 			return err
@@ -285,11 +296,6 @@ func (s *Store) StartForkBatch(ctx context.Context, f ForkSpec, expected, next F
 	}
 	if err = writeForkProgress(ctx, tx, f.Key(), next); err != nil {
 		return err
-	}
-	// Consuming an empty or completed slot has no new GitHub observation.
-	if next.Round == p.Round && f.Schedule != nil && next.ScheduleWindow != nil && next.ScheduleWindow.Closed &&
-		!reflect.DeepEqual(p.ScheduleWindow, next.ScheduleWindow) {
-		return tx.Commit()
 	}
 	if _, err = s.observeTx(ctx, tx, f.Key(), forkSnapshot(f, next, o)); err != nil {
 		return err
