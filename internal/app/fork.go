@@ -19,12 +19,15 @@ type BranchRef struct {
 	Branch string `json:"branch"`
 }
 type ForkSpec struct {
-	ID              string           `json:"id"`
-	Channel         string           `json:"channel,omitempty"`
-	Upstream        BranchRef        `json:"upstream"`
-	Target          BranchRef        `json:"target"`
-	LocalRepository string           `json:"local_repository,omitempty"`
-	Queue           *ForkQueueConfig `json:"queue,omitempty"`
+	ID              string              `json:"id"`
+	Channel         string              `json:"channel,omitempty"`
+	Upstream        BranchRef           `json:"upstream"`
+	Target          BranchRef           `json:"target"`
+	LocalRepository string              `json:"local_repository,omitempty"`
+	Queue           *ForkQueueConfig    `json:"queue,omitempty"`
+	StartAfter      string              `json:"start_after,omitempty"`
+	Schedule        *ForkScheduleConfig `json:"schedule,omitempty"`
+	Validation      *ForkCommitPolicy   `json:"validation,omitempty"`
 }
 
 // An operator may acknowledge one already published merge without authorizing
@@ -61,9 +64,13 @@ func validBranch(s string) bool {
 }
 func (f ForkSpec) Key() string { return "fork:" + f.ID }
 func (f ForkSpec) Version() string {
-	// Queue policy may change without changing the maintained repository pair.
-	// The complete policy is still included in the guide's proof fingerprint.
+	// The calendar and validation parameters can evolve within a rule.
+	// Validation parameters are pinned in the guide; the calendar is pinned per window.
 	f.Queue = nil
+	f.Schedule = nil
+	if f.Validation != nil {
+		f.Validation = &ForkCommitPolicy{Mode: f.Validation.Mode}
+	}
 	f.Channel = ""
 	return hash(canonical(f))
 }
@@ -105,6 +112,27 @@ func (c Config) validateForks() error {
 		if g.ForkSyncMode == adaptedBatches && f.LocalRepository == "" {
 			return errors.New("adapted batches require a complete local_repository")
 		}
+		if f.StartAfter != "" || f.Schedule != nil || f.Validation != nil {
+			if f.Queue != nil || g.ForkSyncMode != adaptedBatches {
+				return errors.New("configured baselines, schedules and per-commit checks require serial adapted-batches")
+			}
+			if f.StartAfter != "" && !shaRE.MatchString(f.StartAfter) {
+				return errors.New("fork start_after must be a full upstream commit SHA")
+			}
+			if f.Schedule != nil {
+				if f.StartAfter == "" || f.Validation == nil {
+					return errors.New("scheduled fork requires start_after and per-commit validation")
+				}
+				if err := f.Schedule.validate(); err != nil {
+					return err
+				}
+			}
+			if f.Validation != nil {
+				if err := f.Validation.validate(); err != nil {
+					return err
+				}
+			}
+		}
 		if f.Queue != nil {
 			if f.Queue.MaxOpenPRs < 0 || f.Queue.MaxOpenPRs > 50 {
 				return errors.New("fork queue requires max_open_prs in 1..50 (0 defaults to 10)")
@@ -142,6 +170,11 @@ func (c Config) validateForks() error {
 // Only progress needed to recover is persisted. Source and review bodies remain
 // in the current snapshot, while old reports follow ordinary retention rules.
 type ForkProgress struct {
+	ScheduleWindow   *ForkScheduleWindow `json:"schedule_window,omitempty"`
+	BatchSources     []string            `json:"batch_sources,omitempty"`
+	ValidatedCommits *ForkCommitProof    `json:"validated_commits,omitempty"`
+	TargetCheckRun   int64               `json:"target_check_run,omitempty"`
+
 	ValidatedResolution *SyncMergeResolution `json:"validated_resolution,omitempty"`
 
 	WorkStatus         *ForkWorkStatus `json:"work_status,omitempty"`
@@ -243,7 +276,14 @@ func (d WorkDefinition) Guide(c Config) (RepositoryGuide, error) {
 	g, err := d.guide(c, adaptedMergeInstruction)
 	if err == nil && d.Fork != nil {
 		if g.ForkSyncMode == adaptedBatches {
-			g.Text += "\n\n" + adaptedProvenanceInstruction
+			if d.Fork.Validation == nil {
+				g.Text += "\n\n" + adaptedProvenanceInstruction
+			} else {
+				g.Text += "\n\n" + perCommitInstruction
+				if len(d.Fork.Validation.TestCommands) > 0 {
+					g.TestCommands = d.Fork.Validation.TestCommands
+				}
+			}
 		}
 		if d.Fork.Queue != nil {
 			g.ForkQueue = d.Fork.Queue
@@ -274,8 +314,14 @@ func (d WorkDefinition) guide(c Config, adaptedMerge string) (RepositoryGuide, e
 			g.Text += "\n\n" + projectCollaborationInstruction
 		}
 		if g.ForkSyncMode == adaptedBatches {
-			g.Text += "\n\nUse start-sync-batch to select the oldest next first-parent upstream commits after the documented baseline or verified completed batch. Prepare a separate branch from the target, port only the listed changes and preserve custom behavior. Record adaptations and already-present changes for human review; ancestry does not prove ported semantics. Test the actual adapted head merged with the current target. No upstream writes or direct target pushes; only the current sync branch and its PR. " + adaptedMerge
-			g.Text += "\nTrusted maintenance rule: " + string(canonical(d.Fork))
+			start := "Use start-sync-batch to select the oldest next first-parent upstream commits after the documented baseline or verified completed batch."
+			rule := *d.Fork
+			rule.Schedule = nil
+			if rule.Validation != nil {
+				start = "Use start-sync-batch for a manual rule without an active scheduled window. For scheduled rules, periodic collection selects the next serial batch inside the pinned upstream window."
+			}
+			g.Text += "\n\n" + start + " Prepare a separate branch from the target, port only the listed changes and preserve custom behavior. Record adaptations and already-present changes for human review; ancestry does not prove ported semantics. Test the actual adapted head merged with the current target. No upstream writes or direct target pushes; only the current sync branch and its PR. " + adaptedMerge
+			g.Text += "\nTrusted maintenance rule: " + string(canonical(rule))
 		} else {
 			g.Text += "\n\nKeep the sync PR head exactly equal to the pinned upstream commit; do not add integration commits or edits. Test its temporary merge with the current target to preserve custom behavior. Conflicts or failed regressions require a decision. Merge using a merge commit only when authorized, and verify the resulting tree against the tested merge tree. Upstream is read-only. Push only the current round's sync branch; merge only its PR into the configured target. No force pushes except an exact operator sync_branch_replacement grant checked against the expected remote head.\nTrusted maintenance rule: " + string(canonical(d.Fork))
 		}
@@ -326,6 +372,9 @@ func (s *Service) collectForkNow(ctx context.Context, spec ForkSpec) error {
 		}
 		return err
 	}
+	if err = checkForkMainline(ctx, spec, progress, facts.Upstream); err != nil {
+		return err
+	}
 	if err = s.Store.ObserveFork(ctx, spec, progress, facts); err != nil {
 		return err
 	}
@@ -342,9 +391,22 @@ func planFork(spec ForkSpec, p ForkProgress, o ForkObservation, now int64) ForkP
 	}
 	p.SpecVersion = spec.Version()
 	p.ObservedUpstream = o.Upstream
+	if p.Round == "" {
+		switch {
+		case spec.Schedule != nil || forkWindowActive(p):
+			p.Phase = "scheduled"
+			return p
+		case spec.Validation != nil || spec.StartAfter != "":
+			// The first manual event establishes the coordinator's authority.
+			// Only start-sync-batch can select a source range for this rule.
+			p.Round = hash([]byte(spec.Key() + ":awaiting-batch"))
+			p.Phase = "awaiting-batch"
+			return p
+		}
+	}
 	// Adapted and queued rounds are explicitly selected from the verified cursor. Never
 	// fall back to merging the latest upstream after finishing a batch.
-	if (p.SyncMode == adaptedBatches || spec.Queue != nil) && (p.Phase == "synced" || p.Phase == "restart") {
+	if (p.SyncMode == adaptedBatches || spec.Queue != nil) && (p.Phase == "synced" || p.Phase == "accounted" || p.Phase == "restart") {
 		return p
 	}
 	if p.Round == "" || p.Phase == "synced" || p.Phase == "restart" {
@@ -386,9 +448,13 @@ func forkSnapshot(spec ForkSpec, p ForkProgress, o ForkObservation) []byte {
 	if p.SyncMode == adaptedBatches || p.BatchID != "" {
 		facts := objects["fork"]
 		facts["sync_mode"], facts["batch_after"], facts["batch_commits"], facts["batch_reason"] = p.SyncMode, p.BatchAfter, p.BatchCommits, p.BatchReason
-		facts["observed_upstream_sha"] = o.Upstream
+		if spec.Validation == nil {
+			facts["observed_upstream_sha"] = o.Upstream
+			facts["next_batch_ready"] = p.Phase == "synced" && p.Upstream != o.Upstream
+		} else {
+			facts["batch_sources"] = p.BatchSources
+		}
 		facts["adaptation_baseline"] = p.AdaptationBaseline
-		facts["next_batch_ready"] = p.Phase == "synced" && p.Upstream != o.Upstream
 	}
 	if p.Queue != nil {
 		objects["fork"]["target_branch"] = forkTargetBranch(spec, p)

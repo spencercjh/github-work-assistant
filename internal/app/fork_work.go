@@ -19,7 +19,7 @@ func requireForkExecution(w WorkContext, in WorkInput) error {
 	if err := requireForkContext(w, in); err != nil {
 		return err
 	}
-	if w.Fork.Phase == "synced" {
+	if w.Fork.Phase == "synced" || w.Fork.Phase == "accounted" {
 		return ErrWorkDenied
 	}
 	if w.Fork.SyncMode != w.Guide.ForkSyncMode {
@@ -53,7 +53,7 @@ func (s *Service) checkForkAction(ctx context.Context, w WorkContext, in GitHubA
 		return result, ErrStaleWork
 	}
 	if in.Action == "push" || in.Action == "open-pr" || in.Action == "merge" || in.Action == "resolve-review-thread" || in.Action == "retarget-pr" || (p.SyncMode == adaptedBatches && in.Action == "edit-pr") {
-		if p.ValidatedHead != in.Head || p.ValidatedGuide != in.GuideVersion || p.ValidatedBase != in.Base || !validForkProofHead(*p) || !shaRE.MatchString(p.ValidatedTree) {
+		if p.ValidatedHead != in.Head || p.ValidatedGuide != in.GuideVersion || p.ValidatedBase != in.Base || !validForkProofHead(*p) || !shaRE.MatchString(p.ValidatedTree) || (f.Validation != nil && !forkCommitProofMatches(*p, false)) {
 			return result, errors.New("run test-worktree for this commit, target and guide before writing")
 		}
 		local, err := s.verifyForkWorkspace(ctx, w, in.WorkInput)
@@ -159,6 +159,11 @@ func (s *Service) checkForkAction(ctx context.Context, w WorkContext, in GitHubA
 	default:
 		return result, ErrWorkDenied
 	}
+	if f.Validation != nil && (in.Action == "push" || in.Action == "open-pr" || in.Action == "merge") {
+		if _, err := s.requireForkTargetGate(ctx, f, p, in.Action == "merge"); err != nil {
+			return result, err
+		}
+	}
 	mergeMethod := "a merge commit"
 	if p.SyncMode == adaptedBatches {
 		mergeMethod = "squash"
@@ -171,6 +176,9 @@ func (s *Service) recordForkResult(ctx context.Context, w WorkContext, in WorkRe
 		return err
 	}
 	p := cloneForkProgress(*w.Fork)
+	if p.Phase == "accounted" {
+		return ErrWorkDenied
+	}
 	if p.Phase == "synced" {
 		if in.Outcome != "merged" || p.LastSuccess != p.Upstream || p.SyncMode != w.Guide.ForkSyncMode {
 			return ErrWorkDenied
@@ -178,7 +186,7 @@ func (s *Service) recordForkResult(ctx context.Context, w WorkContext, in WorkRe
 		if err := s.verifyCompletedForkEvidence(ctx, w, in.WorkInput); err != nil {
 			return err
 		}
-	} else if in.Outcome == "merged" || in.Outcome == "changes-ready" || in.ReviewOnly {
+	} else if in.Outcome == "merged" || in.Outcome == "changes-ready" || in.Outcome == "accounted" || in.ReviewOnly {
 		if err := requireForkWork(w, in.WorkInput); err != nil {
 			return err
 		}
@@ -205,14 +213,37 @@ func (s *Service) recordForkResult(ctx context.Context, w WorkContext, in WorkRe
 	if in.ReviewOnly {
 		effectiveOutcome = "changes-ready"
 	}
+	f, _ := s.Config.Fork(w.Event.Key)
 	switch effectiveOutcome {
+	case "accounted":
+		if f.Validation == nil || p.PR != 0 || snapshot.Objects["pull"] != nil || str(forkFacts(w)["remote_head"]) != "" ||
+			p.ValidatedGuide != in.GuideVersion || p.ValidatedBase != str(forkFacts(w)["target_sha"]) || !forkCommitProofMatches(p, true) {
+			return errors.New("accounted requires a current, independently approved and tested all-skipped batch with no remote branch or PR")
+		}
+		local, err := s.verifyForkWorkspace(ctx, w, in.WorkInput)
+		if err != nil || local.Head != p.ValidatedHead {
+			return errors.New("the reviewed no-change workspace is no longer current")
+		}
+		if mapping, _, err := validateForkMapping(ctx, f, &p, local); err != nil || mapping != p.ValidatedMapping {
+			return errors.New("the no-change mapping differs from the independently reviewed proof")
+		}
+		p.LastSuccess, p.Phase, p.NextAttempt = p.Upstream, "accounted", 0
 	case "merged":
 		pull, facts := snapshot.Objects["pull"], forkFacts(w)
 		if pull["merged"] != true || !validForkProofHead(p) || !shaRE.MatchString(p.ValidatedTree) || pull["head"] != p.ValidatedHead || !s.forkCompletionGuideMatches(w) || (p.SyncMode != adaptedBatches && (facts["contains_pinned"] != true || facts["contains_validated"] != true)) || facts["merge_verified"] != true {
 			return errors.New("sync completion requires the tested head and merge tree in the remote target, plus refreshed merged PR evidence")
 		}
+		if f.Validation != nil && p.Phase != "synced" {
+			if !forkCommitProofMatches(p, false) {
+				return errors.New("merge completion requires a passing proof for every source")
+			}
+			var err error
+			p.TargetCheckRun, err = s.requireForkTargetGate(ctx, f, &p, true)
+			if err != nil {
+				return err
+			}
+		}
 		if p.Queue != nil && p.Phase != "synced" {
-			f, _ := s.Config.Fork(w.Event.Key)
 			if queueHead(p) != p.BatchID || p.ParentBatch != "" || p.TargetBranch != f.Target.Branch || pull["base"] != f.Target.Branch {
 				return errors.New("completion must be the queue head merged into the integration branch")
 			}
@@ -262,6 +293,9 @@ func (s *Service) forkCompletionGuideMatches(w WorkContext) bool {
 		return true
 	}
 	if w.Fork.SyncMode != adaptedBatches {
+		return false
+	}
+	if f, ok := s.Config.Fork(w.Event.Key); ok && f.Validation != nil {
 		return false
 	}
 	d, err := s.Config.WorkDefinition(w.Event.Key)
@@ -325,8 +359,10 @@ func (s *Service) RestartFork(ctx context.Context, in WorkInput) (ForkProgress, 
 	_ = json.Unmarshal(w.Snapshot, &snapshot)
 	pull := snapshot.Objects["pull"]
 	legacyMerged := w.Fork.SyncMode == "" && w.Fork.ValidatedResolution == nil && pull["merged"] == true && shaRE.MatchString(str(pull["head"])) && pull["head"] != w.Fork.Upstream && forkFacts(w)["contains_pinned"] == true
-	if pull["state"] != "closed" || (pull["merged"] != false && !legacyMerged) {
-		return ForkProgress{}, errors.New("restart requires a closed unmerged PR or explicit retirement of a merged legacy integration head already containing pinned upstream")
+	f, _ := s.Config.Fork(w.Event.Key)
+	retryUnpublished := f.Validation != nil && !queueValidationRunning(*w.Fork) && unpublishedForkBatch(*w.Fork, forkFacts(w), pull)
+	if !retryUnpublished && (pull["state"] != "closed" || (pull["merged"] != false && !legacyMerged)) {
+		return ForkProgress{}, errors.New("restart requires an unpublished per-commit batch, a closed unmerged PR, or explicit retirement of a merged legacy integration head already containing pinned upstream")
 	}
 	p := *w.Fork
 	if p.Queue != nil {

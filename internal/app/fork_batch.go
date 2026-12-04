@@ -28,7 +28,7 @@ func validForkProofHead(p ForkProgress) bool {
 			return false
 		}
 		if p.SyncMode == adaptedBatches {
-			return p.ValidatedHead != p.InitialTarget
+			return p.ValidatedHead != p.InitialTarget && (len(p.BatchSources) == 0 || forkCommitProofMatches(p, false))
 		}
 	}
 	return p.SyncMode == "" && (p.ValidatedHead == p.Upstream || p.ValidatedResolution.matches(p.Upstream, p.ValidatedBase, p.ValidatedHead, p.ValidatedTree))
@@ -40,21 +40,9 @@ func nextForkBatch(ctx context.Context, repo *forkGitRepository, after, latest s
 	if !shaRE.MatchString(after) || !shaRE.MatchString(latest) || count < 1 || count > 50 {
 		return nil, errors.New("batch requires a full baseline SHA and count in 1..50")
 	}
-	text, err := repo.run(ctx, "rev-list", "--first-parent", latest)
+	pending, err := forkMainlineRange(ctx, repo, after, latest)
 	if err != nil {
-		return nil, errors.New("cannot read upstream mainline history")
-	}
-	pending := []string{}
-	found := false
-	for _, sha := range strings.Fields(text) {
-		if sha == after {
-			found = true
-			break
-		}
-		pending = append(pending, sha)
-	}
-	if !found {
-		return nil, errors.New("baseline is not on the current upstream first-parent history; reconcile rewritten or divergent history")
+		return nil, err
 	}
 	if len(pending) == 0 {
 		return nil, errors.New("no upstream mainline changes after this cursor")
@@ -87,6 +75,9 @@ func (s *Service) StartForkBatch(ctx context.Context, in ForkBatchInput) (ForkPr
 	if !ok || w.Fork == nil || (w.Guide.ForkSyncMode != adaptedBatches && f.Queue == nil) || w.Guide.Mode != "local-edit" || f.queueGitSpec().LocalRepository == "" || w.Task == nil || w.Task.TaskID != in.TaskID || w.Task.GuideVersion != in.GuideVersion || w.Task.EvidenceVersion != in.EvidenceVersion {
 		return ForkProgress{}, ErrWorkDenied
 	}
+	if f.Schedule != nil || forkWindowActive(*w.Fork) {
+		return *w.Fork, errors.New("periodic collection opens batches within the configured schedule")
+	}
 	if f.Queue != nil {
 		return s.startQueuedForkBatch(ctx, in, w, f)
 	}
@@ -96,8 +87,9 @@ func (s *Service) StartForkBatch(ctx context.Context, in ForkBatchInput) (ForkPr
 		return p, ErrStaleWork
 	}
 	facts, pull := snapshot.Objects["fork"], snapshot.Objects["pull"]
-	retired := p.Phase == "restart" && pull["state"] == "closed" && pull["merged"] == false
-	if p.Phase != "synced" && !retired && (p.PR != 0 || str(facts["remote_head"]) != "") {
+	retired := p.Phase == "restart" && (pull["state"] == "closed" && pull["merged"] == false ||
+		(f.Validation != nil && unpublishedForkBatch(p, facts, pull)))
+	if p.Phase != "synced" && p.Phase != "accounted" && !retired && (p.PR != 0 || str(facts["remote_head"]) != "") {
 		return p, errors.New("finish or explicitly retire the published round before selecting another batch")
 	}
 	after := p.LastSuccess
@@ -105,48 +97,35 @@ func (s *Service) StartForkBatch(ctx context.Context, in ForkBatchInput) (ForkPr
 		after = p.BatchAfter // Retrying an unpublished batch must not skip it.
 	}
 	if after == "" {
+		after = f.StartAfter
+	}
+	if after == "" {
 		after = in.After
 	} else if in.After != "" && in.After != after {
-		return p, errors.New("batch must resume after the verified cursor, or retry the same unfinished baseline")
+		return p, errors.New("batch must resume after the configured baseline, verified cursor or unfinished baseline")
+	}
+	if f.Validation != nil && (queueValidationRunning(p) || (p.Phase == "accounted" && !forkAccountedTargetMatches(p, facts))) {
+		return p, errors.New("finish running validation or reconcile the last verified no-change target before retrying")
 	}
 	if p.Phase == "synced" && p.SyncMode == adaptedBatches && (pull["merged"] != true || facts["merge_verified"] != true || !validForkProofHead(p)) {
 		return p, errors.New("previous batch merge no longer matches its proof")
 	}
-	repo, err := openForkGitRepository(ctx, f)
+	through, count := p.ObservedUpstream, in.Count
+	if f.Validation != nil && p.SyncMode == adaptedBatches && p.Phase != "synced" && p.Phase != "accounted" {
+		// Retry the same range on the current target, including mapping for
+		// every source item once an initial slice has been selected.
+		through, count = p.Upstream, len(p.BatchCommits)
+	}
+	var next ForkProgress
+	var o ForkObservation
+	err = withForkGitRepository(ctx, f, func(repo *forkGitRepository) error {
+		var selectErr error
+		next, o, selectErr = selectAdaptedForkBatch(ctx, repo, f, p, snapshot, after, through, count, in.Reason, time.Now())
+		return selectErr
+	})
 	if err != nil {
 		return p, err
 	}
-	defer repo.close()
-	if err = repo.ensureCommit(ctx, f.Upstream.Repo, p.ObservedUpstream); err != nil {
-		return p, err
-	}
-	batch, err := nextForkBatch(ctx, repo, after, p.ObservedUpstream, in.Count)
-	if err != nil {
-		return p, err
-	}
-	target := str(facts["target_sha"])
-	if !shaRE.MatchString(target) {
-		return p, ErrStaleWork
-	}
-	if err = repo.ensureCommit(ctx, f.Target.Repo, target); err != nil {
-		return p, err
-	}
-	end := batch[len(batch)-1]
-	round := hash([]byte(fmt.Sprintf("%s:%s:%s:%s:%d", f.Key(), after, end, target, p.Revision+1)))
-	baseline := p.AdaptationBaseline
-	if baseline == "" {
-		baseline = after
-	}
-	next := ForkProgress{AdaptationBaseline: baseline, PrivateRepos: p.PrivateRepos, SpecVersion: p.SpecVersion, SyncMode: adaptedBatches,
-		Round: round, Phase: "working", BatchAfter: after, BatchCommits: batch, BatchReason: in.Reason,
-		Upstream: end, InitialTarget: target, ObservedUpstream: p.ObservedUpstream,
-		Branch: "ghraft/sync/" + f.ID + "/" + round[:12], LastSuccess: p.LastSuccess,
-		NextAttempt: time.Now().Add(4 * time.Hour).Unix()}
-	contains, err := repo.contains(ctx, end, target)
-	if err != nil {
-		return p, err
-	}
-	o := ForkObservation{Classification: snapshot.Classification, Upstream: p.ObservedUpstream, Target: target, ContainsPinned: contains, Objects: Objects{}}
 	// Recheck current ownership, policy and the input snapshot after local work.
 	fresh, err := s.checkWork(ctx, in.WorkInput, "coordinate")
 	if err != nil {
@@ -159,6 +138,72 @@ func (s *Service) StartForkBatch(ctx context.Context, in ForkBatchInput) (ForkPr
 		return p, err
 	}
 	return s.Store.ForkProgress(ctx, f.Key())
+}
+
+func unpublishedForkBatch(p ForkProgress, facts, pull map[string]any) bool {
+	return p.PR == 0 && pull == nil && str(facts["remote_head"]) == ""
+}
+
+func selectAdaptedForkBatch(ctx context.Context, repo *forkGitRepository, f ForkSpec, p ForkProgress, snapshot Snapshot, after, through string, count int, reason string, now time.Time) (ForkProgress, ForkObservation, error) {
+	var next ForkProgress
+	var o ForkObservation
+	if err := repo.ensureCommit(ctx, f.Upstream.Repo, through); err != nil {
+		return next, o, err
+	}
+	if err := repo.ensureCommit(ctx, f.Upstream.Repo, after); err != nil {
+		return next, o, err
+	}
+	batch, err := nextForkBatch(ctx, repo, after, through, count)
+	if err != nil {
+		return next, o, err
+	}
+	target := str(snapshot.Objects["fork"]["target_sha"])
+	if !shaRE.MatchString(target) {
+		return next, o, ErrStaleWork
+	}
+	if err = repo.ensureCommit(ctx, f.Target.Repo, target); err != nil {
+		return next, o, err
+	}
+	end := batch[len(batch)-1]
+	round := hash([]byte(fmt.Sprintf("%s:%s:%s:%s:%d", f.Key(), after, end, target, p.Revision+1)))
+	baseline := p.AdaptationBaseline
+	if baseline == "" {
+		baseline = after
+	}
+	next = ForkProgress{AdaptationBaseline: baseline, PrivateRepos: p.PrivateRepos, SpecVersion: p.SpecVersion,
+		SyncMode: adaptedBatches, Round: round, Phase: "working", BatchAfter: after, BatchCommits: batch,
+		BatchReason: reason, Upstream: end, InitialTarget: target, ObservedUpstream: p.ObservedUpstream,
+		Branch: "ghraft/sync/" + f.ID + "/" + round[:12], LastSuccess: p.LastSuccess,
+		ScheduleWindow: p.ScheduleWindow, NextAttempt: now.Add(4 * time.Hour).Unix()}
+	if f.Validation != nil {
+		next.BatchSources, err = forkBatchSources(ctx, repo, after, batch)
+		if err != nil {
+			return next, o, err
+		}
+	}
+	contains, err := repo.contains(ctx, end, target)
+	o = ForkObservation{Classification: snapshot.Classification, Upstream: p.ObservedUpstream,
+		Target: target, ContainsPinned: contains, Objects: Objects{}}
+	return next, o, err
+}
+
+// Each mainline item contributes precisely the graph newly reachable from that
+// item, including side merges and the mainline merge's own resolution.
+func forkBatchSources(ctx context.Context, repo *forkGitRepository, after string, batch []string) ([]string, error) {
+	var sources []string
+	for _, sha := range batch {
+		out, err := repo.run(ctx, "rev-list", "--reverse", "--topo-order", sha, "^"+after)
+		if err != nil {
+			return nil, fmt.Errorf("expand source item %s: %w", sha, err)
+		}
+		rows := strings.Fields(out)
+		if len(rows) == 0 || rows[len(rows)-1] != sha {
+			return nil, errors.New("source inventory does not end at the selected mainline commit")
+		}
+		sources = append(sources, rows...)
+		after = sha
+	}
+	return sources, nil
 }
 
 // The round transition and new event commit atomically; discussion identity,
@@ -179,6 +224,29 @@ func (s *Store) StartForkBatch(ctx context.Context, f ForkSpec, expected, next F
 	}
 	if p.Revision != expected.Revision || p.Round != expected.Round || p.SpecVersion != next.SpecVersion || (version != "" && version != current) {
 		return ErrStaleWork
+	}
+	if f.Validation != nil && p.Round != "" && next.Round != p.Round && (p.Phase == "synced" || p.Phase == "accounted") {
+		var body string
+		if err = tx.QueryRowContext(ctx, `SELECT body FROM ghraft_snapshots WHERE resource_key=?`, f.Key()).Scan(&body); err != nil {
+			return err
+		}
+		var snapshot Snapshot
+		if err = json.Unmarshal([]byte(body), &snapshot); err != nil {
+			return err
+		}
+		// Keep the verified identities and evidence digest within permanent
+		// metadata. Raw PR content follows normal snapshot/event retention.
+		proof := struct {
+			Progress     ForkProgress `json:"progress"`
+			EvidenceHash string       `json:"evidence_hash"`
+			PR           int          `json:"pr"`
+			Head         string       `json:"head"`
+			Base         string       `json:"base"`
+			Merge        string       `json:"merge"`
+		}{p, current, p.PR, p.ValidatedHead, p.ValidatedBase, str(snapshot.Objects["fork"]["merge_commit_sha"])}
+		if err = tx.Upsert(ctx, &metaRecord{"fork-commit-archive:" + hash([]byte(f.Key()+":"+p.Round)), string(canonical(proof))}, []string{"name"}, nil); err != nil {
+			return err
+		}
 	}
 	if p.Queue != nil {
 		for _, b := range p.Queue.Batches {
@@ -217,6 +285,11 @@ func (s *Store) StartForkBatch(ctx context.Context, f ForkSpec, expected, next F
 	}
 	if err = writeForkProgress(ctx, tx, f.Key(), next); err != nil {
 		return err
+	}
+	// Consuming an empty or completed slot has no new GitHub observation.
+	if next.Round == p.Round && f.Schedule != nil && next.ScheduleWindow != nil && next.ScheduleWindow.Closed &&
+		!reflect.DeepEqual(p.ScheduleWindow, next.ScheduleWindow) {
+		return tx.Commit()
 	}
 	if _, err = s.observeTx(ctx, tx, f.Key(), forkSnapshot(f, next, o)); err != nil {
 		return err

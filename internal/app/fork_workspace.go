@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -201,7 +202,11 @@ func (s *Service) verifyForkWorkspace(ctx context.Context, w WorkContext, in Wor
 	}
 	if p.SyncMode == adaptedBatches {
 		workspace.MappingFile = metadata + ".commits.json"
-		workspace.Verification = "Adapted source retains the initial target. " + adaptedProvenanceInstruction
+		instruction := adaptedProvenanceInstruction
+		if f.Validation != nil {
+			instruction = perCommitInstruction
+		}
+		workspace.Verification = "Adapted source retains the initial target. " + instruction
 	}
 	return workspace, nil
 }
@@ -261,14 +266,16 @@ func cleanCommitted(ctx context.Context, path string) error {
 }
 
 type WorkspaceTest struct {
-	Attempt    string `json:"attempt,omitempty"`
-	Head       string `json:"head"`
-	Tree       string `json:"tree"`
-	Base       string `json:"base"`
-	Passed     bool   `json:"passed"`
-	Log        string `json:"log"`
-	LogHash    string `json:"log_hash"`
-	PRBodyFile string `json:"pr_body_file,omitempty"`
+	Attempt     string           `json:"attempt,omitempty"`
+	Head        string           `json:"head"`
+	Tree        string           `json:"tree"`
+	Base        string           `json:"base"`
+	Passed      bool             `json:"passed"`
+	Log         string           `json:"log"`
+	LogHash     string           `json:"log_hash"`
+	PRBodyFile  string           `json:"pr_body_file,omitempty"`
+	Commits     *ForkCommitProof `json:"commits,omitempty"`
+	TargetCheck *ForkTargetCheck `json:"target_check,omitempty"`
 }
 
 // Test commands come only from the trusted local guide. Tests still execute
@@ -297,7 +304,11 @@ func (s *Service) TestWorkspace(ctx context.Context, in WorkInput) (result Works
 	if err = cleanCommitted(ctx, workspace.Path); err != nil {
 		return result, err
 	}
-	if w.Fork.SyncMode == adaptedBatches && workspace.Head == w.Fork.InitialTarget {
+	f, _ := s.Config.Fork(w.Event.Key)
+	if f.Validation != nil && workspace.Base != w.Fork.InitialTarget {
+		return result, errors.New("target advanced; retry the same source range from the current target before validation")
+	}
+	if w.Fork.SyncMode == adaptedBatches && workspace.Head == w.Fork.InitialTarget && f.Validation == nil {
 		return result, errors.New("adapt and commit this batch before validation")
 	}
 	if len(w.Guide.TestCommands) == 0 {
@@ -319,7 +330,8 @@ func (s *Service) TestWorkspace(ctx context.Context, in WorkInput) (result Works
 	if err = log.Sync(); err != nil {
 		return result, err
 	}
-	testCtx, cancel := context.WithTimeout(ctx, forkTestTimeout)
+	timeout := forkValidationTimeout(f.Validation)
+	testCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	ctx = testCtx
 	p := *w.Fork
@@ -328,9 +340,9 @@ func (s *Service) TestWorkspace(ctx context.Context, in WorkInput) (result Works
 	}
 	p.ValidatedHead, p.ValidatedBase, p.ValidatedTree, p.ValidatedGuide, p.TestLog, p.TestLogHash = "", "", "", "", "", ""
 	p.ValidatedMapping, p.ValidatedPRSection = "", ""
-	p.ValidatedResolution = nil
+	p.ValidatedResolution, p.ValidatedCommits = nil, nil
 	now := time.Now()
-	p.Validation = &ForkValidation{Executor: in.Executor, TaskID: in.TaskID, ID: result.Attempt, Round: p.Round, Head: result.Head, Base: result.Base, Guide: in.GuideVersion, Log: result.Log, State: "running", StartedAt: now.Unix(), HeartbeatAt: now.Unix(), Deadline: now.Add(forkTestTimeout + forkTestLease).Unix()}
+	p.Validation = &ForkValidation{Executor: in.Executor, TaskID: in.TaskID, ID: result.Attempt, Round: p.Round, Head: result.Head, Base: result.Base, Guide: in.GuideVersion, Log: result.Log, State: "running", StartedAt: now.Unix(), HeartbeatAt: now.Unix(), Deadline: now.Add(timeout + forkTestLease).Unix()}
 	// Starting validation resumes execution, even after an earlier review wait.
 	p.Phase, p.NextAttempt = "working", p.Validation.Deadline
 	if err = s.Store.SaveForkProgress(ctx, w.Event.Key, p.Revision, p, nil); err != nil {
@@ -361,58 +373,32 @@ func (s *Service) TestWorkspace(ctx context.Context, in WorkInput) (result Works
 		}
 	}()
 	var mappingHash, prSection string
-	f, _ := s.Config.Fork(w.Event.Key)
+	var rows []ForkCommitMapping
 	if p.SyncMode == adaptedBatches {
-		mappingHash, prSection, err = validateForkMapping(ctx, f, &p, workspace)
+		rows, err = readForkMapping(workspace.MappingFile)
+		if err != nil {
+			return result, err
+		}
+		mappingHash, prSection, err = validateForkMappingRows(ctx, f, &p, workspace, rows)
 		if err != nil {
 			return result, err
 		}
 	}
-	testPath, cleanup, err := s.forkTestWorktree(ctx, workspace)
-	if err != nil {
-		return result, err
-	}
-	defer cleanup()
-	result.Tree, err = forkTestTree(ctx, testPath, result.Base)
-	if err != nil {
-		return result, err
-	}
 	var resolution *SyncMergeResolution
-	if p.SyncMode == "" && result.Head != p.Upstream {
-		r := w.Guide.SyncMergeResolution
-		if !r.matches(p.Upstream, result.Base, result.Head, result.Tree) {
-			return result, errors.New("prospective merge tree differs from the authorized resolution")
-		}
-		copy := *r
-		resolution = &copy
-	}
-	home, err := os.MkdirTemp(s.Config.WorkspaceRoot, "test-home-")
-	if err != nil {
-		return result, err
-	}
-	defer os.RemoveAll(home)
-	fmt.Fprintf(output, "merge tree: %s\n", result.Tree)
-	for _, argv := range w.Guide.TestCommands {
-		fmt.Fprintf(output, "command: %s\n", string(canonical(argv)))
-		cmd := exec.CommandContext(testCtx, argv[0], argv[1:]...)
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		cmd.Cancel = func() error {
-			// Trusted test wrappers often spawn compilers and test workers.
-			// Cancel the group so an interrupted wrapper does not leave them
-			// running after its workspace lock has been released.
-			err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			if errors.Is(err, syscall.ESRCH) {
-				return os.ErrProcessDone
+	var commits *ForkCommitProof
+	if f.Validation != nil {
+		commits, result.Tree, err = s.testForkCommits(ctx, f.Validation, workspace, rows, mappingHash, w.Guide.TestCommands, output)
+	} else {
+		expectedTree := ""
+		if p.SyncMode == "" && result.Head != p.Upstream {
+			r := w.Guide.SyncMergeResolution
+			if r == nil || !r.matches(p.Upstream, result.Base, result.Head, r.Tree) {
+				return result, errors.New("prospective merge differs from the authorized resolution")
 			}
-			return err
+			copy := *r
+			resolution, expectedTree = &copy, r.Tree
 		}
-		cmd.Dir = testPath
-		cmd.WaitDelay = 5 * time.Second
-		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "LANG=C.UTF-8", "CI=true", "PYTHONDONTWRITEBYTECODE=1"}
-		cmd.Stdout, cmd.Stderr = output, output
-		if err = cmd.Run(); err != nil {
-			break
-		}
+		result.Tree, err = s.testForkCandidate(ctx, workspace, w.Guide.TestCommands, output, expectedTree)
 	}
 	if logErr := output.Error(); logErr != nil {
 		return result, logErr
@@ -426,10 +412,7 @@ func (s *Service) TestWorkspace(ctx context.Context, in WorkInput) (result Works
 	}
 	result.LogHash = hash(logged)
 	if err != nil {
-		return result, fmt.Errorf("regression command failed; inspect %s", result.Log)
-	}
-	if tree, err := forkTestTree(ctx, testPath, result.Base); err != nil || tree != result.Tree {
-		return result, errors.New("tests changed the merge result")
+		return result, fmt.Errorf("%w; inspect %s", err, result.Log)
 	}
 	source, err := s.verifyForkWorkspace(ctx, w, in)
 	if err != nil {
@@ -470,7 +453,7 @@ func (s *Service) TestWorkspace(ctx context.Context, in WorkInput) (result Works
 	}
 	p.ValidatedHead, p.ValidatedBase, p.ValidatedTree, p.ValidatedGuide, p.TestLog, p.TestLogHash = result.Head, result.Base, result.Tree, in.GuideVersion, result.Log, result.LogHash
 	p.ValidatedMapping, p.ValidatedPRSection = mappingHash, prSection
-	p.ValidatedResolution = resolution
+	p.ValidatedResolution, p.ValidatedCommits = resolution, commits
 	if p.SyncMode == adaptedBatches {
 		result.PRBodyFile = metadata + ".pr-body.md"
 		if err = os.WriteFile(result.PRBodyFile, []byte(prSection+"\n"), 0600); err != nil {
@@ -483,8 +466,59 @@ func (s *Service) TestWorkspace(ctx context.Context, in WorkInput) (result Works
 	if err = s.Store.SaveForkTestProof(ctx, w.Event.Key, p.Revision, p, w.CurrentVersion); err != nil {
 		return result, err
 	}
-	result.Passed = true
+	result.Passed, result.Commits = true, commits
+	if commits != nil && result.Head != result.Base {
+		check := forkTargetCheck(f, p)
+		result.TargetCheck = &check
+	}
 	return result, nil
+}
+
+func (s *Service) testForkCandidate(ctx context.Context, candidate Workspace, commands [][]string, output io.Writer, expectedTree string) (string, error) {
+	testPath, cleanup, err := s.forkTestWorktree(ctx, candidate)
+	if err != nil {
+		return "", err
+	}
+	defer cleanup()
+	tree, err := forkTestTree(ctx, testPath, candidate.Base)
+	if err != nil {
+		return "", err
+	}
+	if expectedTree != "" && tree != expectedTree {
+		return "", errors.New("prospective merge tree differs from the authorized resolution")
+	}
+	home, err := os.MkdirTemp(s.Config.WorkspaceRoot, "test-home-")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(home)
+	fmt.Fprintf(output, "merge tree: %s\n", tree)
+	for _, argv := range commands {
+		fmt.Fprintf(output, "command: %s\n", string(canonical(argv)))
+		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Cancel = func() error {
+			// Trusted test wrappers often spawn compilers and test workers.
+			// Cancel the group so an interrupted wrapper does not leave them
+			// running after its workspace lock has been released.
+			err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			if errors.Is(err, syscall.ESRCH) {
+				return os.ErrProcessDone
+			}
+			return err
+		}
+		cmd.Dir = testPath
+		cmd.WaitDelay = 5 * time.Second
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "LANG=C.UTF-8", "CI=true", "PYTHONDONTWRITEBYTECODE=1"}
+		cmd.Stdout, cmd.Stderr = output, output
+		if err = cmd.Run(); err != nil {
+			return "", fmt.Errorf("regression command failed: %w", err)
+		}
+	}
+	if current, err := forkTestTree(ctx, testPath, candidate.Base); err != nil || current != tree {
+		return "", errors.New("tests changed the merge result")
+	}
+	return tree, nil
 }
 
 // Only the in-memory test comparison uses this projection. Persisted snapshots,

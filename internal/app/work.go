@@ -239,7 +239,7 @@ func (s *Service) LinkTask(ctx context.Context, in WorkInput) (TaskLink, error) 
 }
 
 func (s *Service) RecordWorkResult(ctx context.Context, in WorkResult) error {
-	if !uuidRE.MatchString(in.ReportID) || len(in.Summary) == 0 || len(in.Summary) > 8000 || !slices.Contains([]string{"investigated", "changes-ready", "needs-decision", "waiting", "merged"}, in.Outcome) {
+	if !uuidRE.MatchString(in.ReportID) || len(in.Summary) == 0 || len(in.Summary) > 8000 || !slices.Contains([]string{"investigated", "changes-ready", "needs-decision", "waiting", "merged", "accounted"}, in.Outcome) {
 		return errors.New("invalid work result")
 	}
 	w, err := s.CheckWork(ctx, in.WorkInput)
@@ -260,8 +260,11 @@ func (s *Service) RecordWorkResult(ctx context.Context, in WorkResult) error {
 			return err
 		}
 	}
+	if in.Outcome == "accounted" && w.Fork == nil {
+		return ErrWorkDenied
+	}
 	if w.Fork != nil {
-		if in.Outcome == "merged" {
+		if in.Outcome == "merged" || in.Outcome == "accounted" {
 			if _, err := s.RefreshWorkContext(ctx, in.EventID); err != nil {
 				return err
 			}

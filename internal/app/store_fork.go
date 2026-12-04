@@ -73,7 +73,8 @@ func (s *Store) ObserveFork(ctx context.Context, spec ForkSpec, expected ForkPro
 		o.ContainsPinned, o.ContainsValidated, o.MergeVerified = o.ContainsLatest, false, false
 	}
 	body := forkSnapshot(spec, next, o)
-	if p.Phase == "synced" && next.Phase == "synced" && next.Round == p.Round {
+	accountedAtTestedTarget := p.Phase == "accounted" && forkCommitProofMatches(p, true) && o.Target == p.ValidatedBase
+	if next.Round == p.Round && next.Phase == p.Phase && (p.Phase == "synced" || accountedAtTestedTarget) {
 		body, err = completedForkSnapshot(ctx, tx, spec.Key(), body)
 		if err != nil {
 			return err
@@ -233,6 +234,9 @@ func (s *Store) saveForkProgress(ctx context.Context, key string, revision int64
 		completed := *v
 		completed.State, completed.FinishedAt = "passed", time.Now().Unix()
 		next.Validation = &completed
+		if len(next.BatchSources) > 0 && !forkCommitProofMatches(next, next.ValidatedHead == next.ValidatedBase) {
+			return errors.New("incomplete proof for the expanded source inventory")
+		}
 		next.NextAttempt = completed.FinishedAt + int64(forkTestFollowup.Seconds())
 	}
 	next.Revision = revision + 1
