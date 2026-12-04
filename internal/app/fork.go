@@ -113,8 +113,8 @@ func (c Config) validateForks() error {
 			return errors.New("adapted batches require a complete local_repository")
 		}
 		if f.StartAfter != "" || f.Schedule != nil || f.Validation != nil {
-			if f.Queue != nil || g.ForkSyncMode != adaptedBatches {
-				return errors.New("configured baselines, schedules and per-commit checks require serial adapted-batches")
+			if g.ForkSyncMode != adaptedBatches {
+				return errors.New("configured baselines, schedules and per-commit checks require adapted-batches")
 			}
 			if f.StartAfter != "" && !shaRE.MatchString(f.StartAfter) {
 				return errors.New("fork start_after must be a full upstream commit SHA")
@@ -279,7 +279,7 @@ func (d WorkDefinition) Guide(c Config) (RepositoryGuide, error) {
 			if d.Fork.Validation == nil {
 				g.Text += "\n\n" + adaptedProvenanceInstruction
 			} else {
-				g.Text += "\n\n" + perCommitInstruction
+				g.Text += "\n\n" + forkCommitInstruction(d.Fork.Queue != nil)
 				if len(d.Fork.Validation.TestCommands) > 0 {
 					g.TestCommands = d.Fork.Validation.TestCommands
 				}
@@ -288,7 +288,11 @@ func (d WorkDefinition) Guide(c Config) (RepositoryGuide, error) {
 		if d.Fork.Queue != nil {
 			g.ForkQueue = d.Fork.Queue
 			if g.ForkSyncMode == adaptedBatches {
-				g.Text += "\n\n" + forkQueueInstruction
+				instruction := forkQueueInstruction
+				if d.Fork.Validation != nil {
+					instruction = strings.Replace(instruction, "continue start-sync-batch while capacity remains", "continue while capacity and source scope allow, using start-sync-batch for a manual rule or the periodic collector for a scheduled rule", 1)
+				}
+				g.Text += "\n\n" + instruction
 			} else {
 				instruction := upstreamQueueInstruction
 				if g.SyncMergeResolution != nil {
@@ -301,7 +305,13 @@ func (d WorkDefinition) Guide(c Config) (RepositoryGuide, error) {
 			g.Text += "\n\n" + mergeResolutionInstruction
 		}
 		g.Version = ""
-		g.Version = hash(canonical(g))
+		versionGuide := g
+		if d.Fork.Validation != nil && g.ForkQueue != nil {
+			queue := *g.ForkQueue
+			queue.MaxOpenPRs = 0
+			versionGuide.ForkQueue = &queue
+		}
+		g.Version = hash(canonical(versionGuide))
 	}
 	return g, err
 }
@@ -319,6 +329,12 @@ func (d WorkDefinition) guide(c Config, adaptedMerge string) (RepositoryGuide, e
 			rule.Schedule = nil
 			if rule.Validation != nil {
 				start = "Use start-sync-batch for a manual rule without an active scheduled window. For scheduled rules, periodic collection selects the next serial batch inside the pinned upstream window."
+				if rule.Queue != nil {
+					start = "Use start-sync-batch for a manual rule. For scheduled rules, periodic collection fills available PR queue slots inside the pinned upstream window. Create each sync PR as ready for review."
+					queue := *rule.Queue
+					queue.MaxOpenPRs = 0
+					rule.Queue = &queue
+				}
 			}
 			g.Text += "\n\n" + start + " Prepare a separate branch from the target, port only the listed changes and preserve custom behavior. Record adaptations and already-present changes for human review; ancestry does not prove ported semantics. Test the actual adapted head merged with the current target. No upstream writes or direct target pushes; only the current sync branch and its PR. " + adaptedMerge
 			g.Text += "\nTrusted maintenance rule: " + string(canonical(rule))

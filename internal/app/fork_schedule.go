@@ -82,13 +82,16 @@ func checkForkMainline(ctx context.Context, f ForkSpec, p ForkProgress, latest s
 	if p.Upstream != "" && p.Phase != "synced" && p.Phase != "accounted" {
 		cursor = p.Upstream
 	}
+	if p.Queue != nil && len(p.Queue.Batches) > 0 {
+		cursor = p.Queue.Batches[len(p.Queue.Batches)-1].Progress.Upstream
+	}
 	if forkWindowActive(p) {
 		cursor = p.ScheduleWindow.Through
 	}
 	if cursor == "" {
 		return nil
 	}
-	return withForkGitRepository(ctx, f, func(r *forkGitRepository) error {
+	return withForkGitRepository(ctx, f.queueGitSpec(), func(r *forkGitRepository) error {
 		if err := r.ensureCommit(ctx, f.Upstream.Repo, latest); err != nil {
 			return err
 		}
@@ -109,6 +112,11 @@ func (s *Service) advanceForkSchedule(ctx context.Context, f ForkSpec, now time.
 	}
 	if p.SpecVersion != f.Version() {
 		return ErrStaleWork
+	}
+	// A retired serial round still owns its source range. Retry it on the
+	// existing serial path before the queue starts issuing successors.
+	if f.Queue != nil && (p.Queue != nil || p.Phase != "restart") {
+		return s.advanceForkQueueSchedule(ctx, f, p, now)
 	}
 	switch p.Phase {
 	case "scheduled", "awaiting-batch", "synced", "accounted", "restart":
@@ -134,11 +142,8 @@ func (s *Service) advanceForkSchedule(ctx context.Context, f ForkSpec, now time.
 	if facts["round"] != p.Round {
 		return ErrStaleWork
 	}
-	if p.Phase == "synced" && (pull["merged"] != true || facts["merge_verified"] != true || !validForkProofHead(p)) {
-		return errors.New("previous scheduled merge no longer matches its proof")
-	}
-	if p.Phase == "accounted" && !forkAccountedTargetMatches(p, facts) {
-		return errors.New("target no longer contains the last verified no-change baseline")
+	if err := checkScheduledForkCompletion(p, snapshot); err != nil {
+		return err
 	}
 	if restart && (pull["state"] != "closed" || pull["merged"] != false) && !unpublishedForkBatch(p, facts, pull) {
 		return errors.New("scheduled batch restart requires an unpublished or closed, unmerged batch")
@@ -184,4 +189,79 @@ func (s *Service) advanceForkSchedule(ctx context.Context, f ForkSpec, now time.
 	}
 	next.ScheduleWindow = window
 	return s.Store.StartForkBatch(ctx, f, p, next, o, version)
+}
+
+func (s *Service) advanceForkQueueSchedule(ctx context.Context, f ForkSpec, p ForkProgress, now time.Time) error {
+	if queueValidationRunning(p) {
+		return nil
+	}
+	if p.Queue == nil && p.Phase != "scheduled" && p.Phase != "awaiting-batch" && !queueBatchFinished(p) {
+		return nil
+	}
+	slot := f.Schedule.dueSlot(now.Unix())
+	window := p.ScheduleWindow
+	if !forkWindowActive(p) && (slot == 0 || (window != nil && slot <= window.Slot)) {
+		return nil
+	}
+	body, version, err := s.Store.Snapshot(ctx, f.Key())
+	if err != nil {
+		return err
+	}
+	var snapshot Snapshot
+	if err = json.Unmarshal(body, &snapshot); err != nil {
+		return err
+	}
+	if snapshot.Objects["fork"]["round"] != p.Round {
+		return ErrStaleWork
+	}
+	if p.Queue == nil {
+		if err := checkScheduledForkCompletion(p, snapshot); err != nil {
+			return err
+		}
+	}
+	guide, err := (WorkDefinition{Key: f.Key(), Fork: &f}).Guide(s.Config)
+	if err != nil {
+		return err
+	}
+	completed := p.LastSuccess
+	if completed == "" {
+		completed = f.StartAfter
+	}
+	frontier := completed
+	if p.Queue != nil && len(p.Queue.Batches) > 0 {
+		frontier = p.Queue.Batches[len(p.Queue.Batches)-1].Progress.Upstream
+	}
+	if !forkWindowActive(p) {
+		window = &ForkScheduleWindow{Slot: slot, After: completed, Through: p.ObservedUpstream,
+			BatchSize: f.Schedule.MaxFirstParentItems, Policy: hash(canonical(f.Schedule))}
+	}
+	next := cloneForkProgress(p)
+	windowCopy := *window
+	next.ScheduleWindow = &windowCopy
+	if completed == window.Through {
+		windowCopy.Closed = true
+	}
+	if windowCopy.Closed || frontier == window.Through || queueAppendBlock(p, f, guide.Version) != "" {
+		if p.ScheduleWindow != nil && *p.ScheduleWindow == windowCopy {
+			return nil
+		}
+		return s.Store.StartForkBatch(ctx, f, p, next, ForkObservation{}, version)
+	}
+	input := ForkBatchInput{Count: window.BatchSize, Reason: "Scheduled upstream window " + time.Unix(window.Slot, 0).UTC().Format(time.RFC3339)}
+	next, observation, err := planQueuedForkBatch(ctx, f, next, snapshot, guide, input, now)
+	if err != nil {
+		return err
+	}
+	return s.Store.StartForkBatch(ctx, f, p, next, observation, version)
+}
+
+func checkScheduledForkCompletion(p ForkProgress, snapshot Snapshot) error {
+	facts, pull := snapshot.Objects["fork"], snapshot.Objects["pull"]
+	if p.Phase == "synced" && (pull["merged"] != true || facts["merge_verified"] != true || !validForkProofHead(p)) {
+		return errors.New("previous scheduled merge no longer matches its proof")
+	}
+	if p.Phase == "accounted" && !forkAccountedTargetMatches(p, facts) {
+		return errors.New("target no longer contains the last verified no-change baseline")
+	}
+	return nil
 }

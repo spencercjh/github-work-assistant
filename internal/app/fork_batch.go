@@ -75,11 +75,8 @@ func (s *Service) StartForkBatch(ctx context.Context, in ForkBatchInput) (ForkPr
 	if !ok || w.Fork == nil || (w.Guide.ForkSyncMode != adaptedBatches && f.Queue == nil) || w.Guide.Mode != "local-edit" || f.queueGitSpec().LocalRepository == "" || w.Task == nil || w.Task.TaskID != in.TaskID || w.Task.GuideVersion != in.GuideVersion || w.Task.EvidenceVersion != in.EvidenceVersion {
 		return ForkProgress{}, ErrWorkDenied
 	}
-	if f.Schedule != nil || forkWindowActive(*w.Fork) {
+	if f.Schedule != nil {
 		return *w.Fork, errors.New("periodic collection opens batches within the configured schedule")
-	}
-	if f.Queue != nil {
-		return s.startQueuedForkBatch(ctx, in, w, f)
 	}
 	p := *w.Fork
 	var snapshot Snapshot
@@ -89,6 +86,26 @@ func (s *Service) StartForkBatch(ctx context.Context, in ForkBatchInput) (ForkPr
 	facts, pull := snapshot.Objects["fork"], snapshot.Objects["pull"]
 	retired := p.Phase == "restart" && (pull["state"] == "closed" && pull["merged"] == false ||
 		(f.Validation != nil && unpublishedForkBatch(p, facts, pull)))
+	serialRetry := p.Queue == nil && retired && f.Validation != nil
+	if forkWindowActive(p) && !serialRetry {
+		if p.LastSuccess != p.ScheduleWindow.Through {
+			return p, errors.New("resume scheduled collection to finish the pinned upstream window")
+		}
+		// RefreshWorkContext has already checked a queue's accepted target
+		// ancestry. A serial completion still needs its observed proof.
+		if p.Queue == nil {
+			if err := checkScheduledForkCompletion(p, snapshot); err != nil {
+				return p, err
+			}
+		}
+		closed := *p.ScheduleWindow
+		closed.Closed = true
+		p.ScheduleWindow = &closed
+	}
+	if f.Queue != nil && !serialRetry {
+		w.Fork = &p
+		return s.startQueuedForkBatch(ctx, in, w, f)
+	}
 	if p.Phase != "synced" && p.Phase != "accounted" && !retired && (p.PR != 0 || str(facts["remote_head"]) != "") {
 		return p, errors.New("finish or explicitly retire the published round before selecting another batch")
 	}
@@ -225,7 +242,18 @@ func (s *Store) StartForkBatch(ctx context.Context, f ForkSpec, expected, next F
 	if p.Revision != expected.Revision || p.Round != expected.Round || p.SpecVersion != next.SpecVersion || (version != "" && version != current) {
 		return ErrStaleWork
 	}
-	if f.Validation != nil && p.Round != "" && next.Round != p.Round && (p.Phase == "synced" || p.Phase == "accounted") {
+	// Pinning or consuming a calendar slot without selecting a batch must not
+	// replace the observed PR or create a work event.
+	if next.Round == p.Round && f.Schedule != nil && next.ScheduleWindow != nil && o.Target == "" &&
+		!reflect.DeepEqual(p.ScheduleWindow, next.ScheduleWindow) {
+		p.ScheduleWindow = next.ScheduleWindow
+		p.Revision++
+		if err = writeForkProgress(ctx, tx, f.Key(), p); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	if f.Validation != nil && p.Queue == nil && p.Round != "" && next.Round != p.Round && queueBatchFinished(p) {
 		var body string
 		if err = tx.QueryRowContext(ctx, `SELECT body FROM ghraft_snapshots WHERE resource_key=?`, f.Key()).Scan(&body); err != nil {
 			return err
@@ -285,11 +313,6 @@ func (s *Store) StartForkBatch(ctx context.Context, f ForkSpec, expected, next F
 	}
 	if err = writeForkProgress(ctx, tx, f.Key(), next); err != nil {
 		return err
-	}
-	// Consuming an empty or completed slot has no new GitHub observation.
-	if next.Round == p.Round && f.Schedule != nil && next.ScheduleWindow != nil && next.ScheduleWindow.Closed &&
-		!reflect.DeepEqual(p.ScheduleWindow, next.ScheduleWindow) {
-		return tx.Commit()
 	}
 	if _, err = s.observeTx(ctx, tx, f.Key(), forkSnapshot(f, next, o)); err != nil {
 		return err

@@ -62,7 +62,13 @@ func cloneForkProgress(p ForkProgress) ForkProgress {
 	_ = json.Unmarshal(canonical(p), &result)
 	return result
 }
-func unqueuedProgress(p ForkProgress) ForkProgress { p.Queue = nil; p.Revision = 0; return p }
+func unqueuedProgress(p ForkProgress) ForkProgress {
+	p.Queue, p.ScheduleWindow, p.Revision = nil, nil, 0
+	return p
+}
+func queueBatchFinished(p ForkProgress) bool {
+	return p.Phase == "synced" || p.Phase == "accounted"
+}
 func queueIndex(p ForkProgress, id string) int {
 	if p.Queue == nil {
 		return -1
@@ -85,7 +91,7 @@ func queueHead(p ForkProgress) string {
 		return ""
 	}
 	for _, b := range p.Queue.Batches {
-		if b.Progress.Phase != "synced" {
+		if !queueBatchFinished(b.Progress) {
 			return b.Progress.BatchID
 		}
 	}
@@ -95,7 +101,7 @@ func queueUnfinished(p ForkProgress) int {
 	n := 0
 	if p.Queue != nil {
 		for _, b := range p.Queue.Batches {
-			if b.Progress.Phase != "synced" {
+			if !queueBatchFinished(b.Progress) {
 				n++
 			}
 		}
@@ -168,6 +174,7 @@ func queueReviewReady(b ForkQueuedBatch, guide string) bool {
 	return p.QueueStale == "" && p.Phase == "awaiting-review" && p.Validation != nil && p.Validation.State == "passed" &&
 		validForkProofHead(p) && shaRE.MatchString(p.ValidatedTree) && p.ValidatedGuide == guide && p.ValidatedBase == o.Target &&
 		p.PR > 0 && pull["state"] == "open" && pull["merged"] == false && pull["head"] == p.ValidatedHead &&
+		(p.ValidatedCommits == nil || pull["draft"] == false) &&
 		o.SyncHead == p.ValidatedHead && pull["base"] == p.TargetBranch && !queueRemoteFailure(o.Objects)
 }
 
@@ -184,7 +191,7 @@ func queueWorkAllowed(p ForkProgress, guide string) error {
 		if b.Progress.BatchID == p.BatchID {
 			return nil
 		}
-		if b.Progress.Phase != "synced" && !queueReviewReady(b, guide) {
+		if !queueBatchFinished(b.Progress) && !queueReviewReady(b, guide) {
 			return errors.New("predecessor is not a tested review-ready batch; repair it before continuing this dependency chain")
 		}
 	}
@@ -198,8 +205,17 @@ func queueSnapshot(p ForkProgress, objects Objects) {
 	objects["fork-queue"] = map[string]any{"selected_batch": p.BatchID, "head_batch": queueHead(p), "prepared_through": p.Queue.PreparedThrough, "merged_through": p.Queue.MergedThrough, "unfinished": queueUnfinished(p)}
 	for _, b := range p.Queue.Batches {
 		x := b.Progress
-		objects["queue:"+x.BatchID] = map[string]any{"batch_id": x.BatchID, "round": x.Round, "phase": x.Phase, "parent_batch": x.ParentBatch, "parent_head": x.ParentHead, "target_branch": x.TargetBranch, "source_after": x.BatchAfter, "source_end": x.Upstream, "head": b.Observation.SyncHead, "pr": x.PR, "stale": x.QueueStale, "created_at": x.CreatedAt, "ready_at": x.ReadyAt, "merged_at": x.MergedAt, "evidence": hash(canonical(b.Observation))}
+		objects["queue:"+x.BatchID] = map[string]any{"batch_id": x.BatchID, "round": x.Round, "phase": x.Phase, "parent_batch": x.ParentBatch, "parent_head": x.ParentHead, "target_branch": x.TargetBranch, "source_after": x.BatchAfter, "source_end": x.Upstream, "head": b.Observation.SyncHead, "pr": x.PR, "stale": x.QueueStale, "created_at": x.CreatedAt, "ready_at": x.ReadyAt, "merged_at": x.MergedAt, "evidence": queueObservationEvidence(x, b.Observation)}
 	}
+}
+
+func queueObservationEvidence(p ForkProgress, o ForkObservation) string {
+	if len(p.BatchSources) > 0 {
+		// The source range is pinned. Live upstream progress drives future
+		// selection and cannot change the evidence for an existing batch.
+		o.Upstream, o.ContainsLatest = "", false
+	}
+	return hash(canonical(o))
 }
 
 // Read all pending batches before a write. A missing response is an error, never
@@ -213,7 +229,7 @@ func (s *Service) collectForkQueue(ctx context.Context, f ForkSpec, expected For
 		if err != nil {
 			return err
 		}
-		if !o.MergeVerified {
+		if !o.MergeVerified && (expected.Phase != "accounted" || !forkAccountedTargetMatches(expected, map[string]any{"target_sha": o.Target, "contains_validated": o.ContainsValidated})) {
 			return errors.New("verify the completed queue merge before disabling queue mode")
 		}
 		next := cloneForkProgress(expected)
@@ -251,7 +267,7 @@ func (s *Service) collectForkQueue(ctx context.Context, f ForkSpec, expected For
 		// the child remains stale until explicitly rebuilt and retargeted.
 		if i > 0 && requested.ParentBatch != "" {
 			parent := next.Queue.Batches[i-1]
-			if parent.Progress.Phase == "synced" || parent.Observation.Objects["pull"]["state"] == "closed" || (requested.SyncMode == adaptedBatches && requested.TargetBranch != parent.Progress.Branch) {
+			if queueBatchFinished(parent.Progress) || parent.Observation.Objects["pull"]["state"] == "closed" || (requested.SyncMode == adaptedBatches && requested.TargetBranch != parent.Progress.Branch) {
 				requested.TargetBranch = f.Target.Branch
 			}
 		}
@@ -269,7 +285,7 @@ func (s *Service) collectForkQueue(ctx context.Context, f ForkSpec, expected For
 		}
 		integration, upstream = main, o.Upstream
 		p := planFork(f, b.Progress, o, time.Now().Unix())
-		if p.Phase != "synced" {
+		if !queueBatchFinished(p) {
 			reason := ""
 			if p.InitialTarget != o.Target && !o.MergeVerified {
 				reason = "tested preparation base changed"
@@ -282,7 +298,7 @@ func (s *Service) collectForkQueue(ctx context.Context, f ForkSpec, expected For
 				if parent.Progress.BatchID != p.ParentBatch {
 					return errors.New("queue dependency order is corrupt")
 				}
-				if parent.Progress.Phase == "synced" {
+				if queueBatchFinished(parent.Progress) {
 					reason = "predecessor merged; rebuild onto integration branch"
 				} else if parent.Progress.QueueStale != "" || parent.Observation.SyncHead != p.ParentHead || (p.SyncMode == adaptedBatches && p.TargetBranch != parent.Progress.Branch) {
 					reason = "predecessor revision changed"
@@ -327,6 +343,9 @@ func (s *Service) collectForkQueue(ctx context.Context, f ForkSpec, expected For
 		if integration == "" {
 			integration = o.Target
 		}
+	}
+	if err := checkForkMainline(ctx, f, next, upstream); err != nil {
+		return err
 	}
 	// Repository visibility is live even when PR evidence is historical. Copy
 	// restrictions to every batch so selecting an accepted batch cannot restore
@@ -384,13 +403,16 @@ func (s *Service) collectForkQueue(ctx context.Context, f ForkSpec, expected For
 	}
 	q := next.Queue
 	next = selected.Progress
-	next.Queue, next.Revision, next.LastSuccess = q, expected.Revision, q.MergedThrough
+	next.Queue, next.ScheduleWindow, next.Revision, next.LastSuccess = q, expected.ScheduleWindow, expected.Revision, q.MergedThrough
 	// One CAS writes every batch, the selected snapshot and its notification.
 	return s.Store.StartForkBatch(ctx, f, expected, next, selected.Observation, "")
 }
 
 func completedQueueBatch(b ForkQueuedBatch) bool {
 	p, o := b.Progress, b.Observation
+	if p.Phase == "accounted" {
+		return p.LastSuccess == p.Upstream && forkCommitProofMatches(p, true)
+	}
 	return p.Phase == "synced" && p.MergedAt > 0 &&
 		o.MergeVerified && shaRE.MatchString(o.MergeCommit)
 }
@@ -431,7 +453,7 @@ func (s *Service) SelectForkBatch(ctx context.Context, in ForkQueueInput) (ForkP
 	}
 	b := p.Queue.Batches[i]
 	next := b.Progress
-	next.Queue, next.Revision, next.LastSuccess = p.Queue, p.Revision, p.Queue.MergedThrough
+	next.Queue, next.ScheduleWindow, next.Revision, next.LastSuccess = p.Queue, p.ScheduleWindow, p.Revision, p.Queue.MergedThrough
 	if err = s.Store.StartForkBatch(ctx, f, p, next, b.Observation, in.EvidenceVersion); err != nil {
 		return p, err
 	}
@@ -451,7 +473,7 @@ func (s *Service) RebuildForkBatch(ctx context.Context, in ForkQueueInput) (Fork
 		return p, errors.New("select the batch before rebuilding it")
 	}
 	i := queueIndex(p, p.BatchID)
-	if i < 0 || p.Phase == "synced" {
+	if i < 0 || queueBatchFinished(p) {
 		return p, ErrWorkDenied
 	}
 	b := p.Queue.Batches[i]
@@ -468,7 +490,7 @@ func (s *Service) RebuildForkBatch(ctx context.Context, in ForkQueueInput) (Fork
 	branch, parentID, parentHead := f.Target.Branch, "", ""
 	if i > 0 {
 		parent := p.Queue.Batches[i-1]
-		if parent.Progress.Phase != "synced" {
+		if !queueBatchFinished(parent.Progress) {
 			if !queueReviewReady(parent, w.Guide.Version) {
 				return p, errors.New("repair and validate the predecessor before rebuilding its dependent")
 			}
@@ -496,7 +518,7 @@ func (s *Service) RebuildForkBatch(ctx context.Context, in ForkQueueInput) (Fork
 	next.GenerationAt = time.Now().Unix()
 	next.ValidatedHead, next.ValidatedBase, next.ValidatedTree, next.ValidatedGuide = "", "", "", ""
 	next.ValidatedMapping, next.ValidatedPRSection, next.TestLog, next.TestLogHash = "", "", "", ""
-	next.ValidatedResolution = nil
+	next.ValidatedResolution, next.ValidatedCommits = nil, nil
 	next.NextAttempt = time.Now().Add(4 * time.Hour).Unix()
 	o := b.Observation
 	o.Target = target
@@ -517,12 +539,44 @@ func (s *Service) RebuildForkBatch(ctx context.Context, in ForkQueueInput) (Fork
 
 func (s *Service) startQueuedForkBatch(ctx context.Context, in ForkBatchInput, w WorkContext, f ForkSpec) (ForkProgress, error) {
 	p := cloneForkProgress(*w.Fork)
-	if queueValidationRunning(p) {
-		return p, errors.New("validation is running; wait for its saved result")
-	}
 	var snap Snapshot
 	if json.Unmarshal(w.Snapshot, &snap) != nil {
 		return p, ErrStaleWork
+	}
+	next, o, err := planQueuedForkBatch(ctx, f, p, snap, w.Guide, in, time.Now())
+	if err != nil {
+		return *w.Fork, err
+	}
+	if _, err = s.checkWork(ctx, in.WorkInput, "coordinate"); err != nil {
+		return *w.Fork, err
+	}
+	if err = s.Store.StartForkBatch(ctx, f, *w.Fork, next, o, in.EvidenceVersion); err != nil {
+		return *w.Fork, err
+	}
+	return s.Store.ForkProgress(ctx, f.Key())
+}
+
+func queueAppendBlock(p ForkProgress, f ForkSpec, guide string) string {
+	if queueValidationRunning(p) {
+		return "validation is running; wait for its saved result"
+	}
+	if queueUnfinished(p) >= f.queueLimit() {
+		return "fork PR queue is full; finish its oldest batch before appending"
+	}
+	if p.Queue != nil {
+		for _, b := range p.Queue.Batches {
+			if !queueBatchFinished(b.Progress) && !queueReviewReady(b, guide) {
+				return "only batches with saved passing validation awaiting review may have successors"
+			}
+		}
+	}
+	return ""
+}
+
+func planQueuedForkBatch(ctx context.Context, f ForkSpec, p ForkProgress, snap Snapshot, guide RepositoryGuide, in ForkBatchInput, now time.Time) (ForkProgress, ForkObservation, error) {
+	var o ForkObservation
+	if reason := queueAppendBlock(p, f, guide.Version); reason != "" {
+		return p, o, errors.New(reason)
 	}
 	facts := snap.Objects["fork"]
 	integration := str(facts["integration_target_sha"])
@@ -531,11 +585,14 @@ func (s *Service) startQueuedForkBatch(ctx context.Context, in ForkBatchInput, w
 	}
 	q := p.Queue
 	if q == nil {
-		if p.Phase != "synced" && (p.PR != 0 || str(facts["remote_head"]) != "") {
-			return p, errors.New("finish the published serial round before initializing the queue")
+		if !queueBatchFinished(p) && (p.PR != 0 || str(facts["remote_head"]) != "") {
+			return p, o, errors.New("finish the published serial round before initializing the queue")
 		}
 		if p.Phase == "synced" && p.SyncMode == adaptedBatches && (facts["merge_verified"] != true || !validForkProofHead(p)) {
-			return p, errors.New("verify the completed serial merge before initializing the queue")
+			return p, o, errors.New("verify the completed serial merge before initializing the queue")
+		}
+		if p.Phase == "accounted" && !forkAccountedTargetMatches(p, facts) {
+			return p, o, errors.New("verify the completed no-change target before initializing the queue")
 		}
 		q = &ForkQueueState{MergedThrough: p.LastSuccess, PreparedThrough: p.LastSuccess, MergedTarget: str(facts["merge_commit_sha"])}
 		if q.MergedTarget == "" {
@@ -544,22 +601,14 @@ func (s *Service) startQueuedForkBatch(ctx context.Context, in ForkBatchInput, w
 			q.MergedTarget = p.InitialTarget
 		}
 	}
-	if queueUnfinished(ForkProgress{Queue: q}) >= f.queueLimit() {
-		return p, errors.New("fork PR queue is full; finish its oldest batch before appending")
-	}
 	after, target, targetBranch := q.MergedThrough, integration, f.Target.Branch
 	parentID, parentHead := "", ""
-	for _, b := range q.Batches {
-		if b.Progress.Phase != "synced" && !queueReviewReady(b, w.Guide.Version) {
-			return p, errors.New("only batches with saved passing validation awaiting review may have successors")
-		}
-	}
 	if len(q.Batches) > 0 {
 		tail := q.Batches[len(q.Batches)-1]
 		after = tail.Progress.Upstream
-		if tail.Progress.Phase != "synced" {
+		if !queueBatchFinished(tail.Progress) {
 			parentID, parentHead = tail.Progress.BatchID, tail.Progress.ValidatedHead
-			if w.Guide.ForkSyncMode == adaptedBatches {
+			if guide.ForkSyncMode == adaptedBatches {
 				target, targetBranch = tail.Progress.ValidatedHead, tail.Progress.Branch
 			}
 		}
@@ -568,64 +617,71 @@ func (s *Service) startQueuedForkBatch(ctx context.Context, in ForkBatchInput, w
 		after = p.BatchAfter
 	}
 	if after == "" {
+		after = f.StartAfter
+	}
+	if after == "" {
 		after = in.After
 	}
 	if in.After != "" && in.After != after {
-		return p, errors.New("queue append must continue the exact prepared frontier; source ranges cannot be skipped")
+		return p, o, errors.New("queue append must continue the exact prepared frontier; source ranges cannot be skipped")
 	}
 	if !shaRE.MatchString(target) {
-		return p, ErrStaleWork
+		return p, o, ErrStaleWork
+	}
+	through := p.ObservedUpstream
+	if forkWindowActive(p) {
+		through = p.ScheduleWindow.Through
 	}
 	repo, err := openForkGitRepository(ctx, f.queueGitSpec())
 	if err != nil {
-		return p, err
+		return p, o, err
 	}
 	defer repo.close()
-	if err = repo.ensureCommit(ctx, f.Upstream.Repo, p.ObservedUpstream); err != nil {
-		return p, err
+	if err = repo.ensureCommit(ctx, f.Upstream.Repo, through); err != nil {
+		return p, o, err
 	}
 	if err = repo.ensureCommit(ctx, f.Target.Repo, target); err != nil {
-		return p, err
+		return p, o, err
 	}
-	if w.Guide.ForkSyncMode == "" && len(q.Batches) == 0 {
+	if guide.ForkSyncMode == "" && len(q.Batches) == 0 {
 		present, err := repo.contains(ctx, after, target)
 		if err != nil {
-			return p, err
+			return p, o, err
 		}
 		if !present {
-			return p, errors.New("original-upstream queue baseline must already be present in the integration history")
+			return p, o, errors.New("original-upstream queue baseline must already be present in the integration history")
 		}
 	}
-	batch, err := nextForkBatch(ctx, repo, after, p.ObservedUpstream, in.Count)
+	batch, err := nextForkBatch(ctx, repo, after, through, in.Count)
 	if err != nil {
-		return p, err
+		return p, o, err
 	}
 	end := batch[len(batch)-1]
 	id := hash([]byte(fmt.Sprintf("%s:batch:%s:%s", f.Key(), after, end)))
 	round := hash([]byte(fmt.Sprintf("%s:%s:%d", id, target, p.Revision+1)))
 	baseline := p.AdaptationBaseline
-	if baseline == "" && w.Guide.ForkSyncMode == adaptedBatches {
+	if baseline == "" && guide.ForkSyncMode == adaptedBatches {
 		baseline = after
 	}
 	next := ForkProgress{Queue: q, BatchID: id, IntegrationBase: integration, ParentBatch: parentID, ParentHead: parentHead, TargetBranch: targetBranch,
-		AdaptationBaseline: baseline, PrivateRepos: p.PrivateRepos, SpecVersion: f.Version(), SyncMode: w.Guide.ForkSyncMode, Round: round,
+		AdaptationBaseline: baseline, PrivateRepos: p.PrivateRepos, SpecVersion: f.Version(), SyncMode: guide.ForkSyncMode, Round: round,
 		Phase: "working", BatchAfter: after, BatchCommits: batch, BatchReason: in.Reason, Upstream: end, InitialTarget: target,
 		ObservedUpstream: p.ObservedUpstream, Branch: "ghraft/sync/" + f.ID + "/" + round[:12], LastSuccess: q.MergedThrough,
-		CreatedAt: time.Now().Unix(), GenerationAt: time.Now().Unix(), NextAttempt: time.Now().Add(4 * time.Hour).Unix()}
+		ScheduleWindow: p.ScheduleWindow, CreatedAt: now.Unix(), GenerationAt: now.Unix(), NextAttempt: now.Add(4 * time.Hour).Unix()}
+	if f.Validation != nil {
+		next.BatchSources, err = forkBatchSources(ctx, repo, after, batch)
+		if err != nil {
+			return p, o, err
+		}
+	}
 	// Completed records are archived by the transaction before removing them from
 	// the bounded active window. A child still based on one must first rebuild.
-	for len(q.Batches) > 0 && q.Batches[0].Progress.Phase == "synced" && (len(q.Batches) == 1 || q.Batches[1].Progress.ParentBatch == "") {
+	for len(q.Batches) > 0 && queueBatchFinished(q.Batches[0].Progress) && (len(q.Batches) == 1 || q.Batches[1].Progress.ParentBatch == "") {
 		q.Batches = q.Batches[1:]
 	}
-	o := ForkObservation{Classification: snap.Classification, Upstream: p.ObservedUpstream, Target: target, IntegrationTarget: integration, Objects: Objects{}}
+	o = ForkObservation{Classification: snap.Classification, Upstream: p.ObservedUpstream, Target: target, IntegrationTarget: integration, Objects: Objects{}}
 	q.Batches = append(q.Batches, ForkQueuedBatch{Progress: unqueuedProgress(next), Observation: o})
-	if _, err = s.checkWork(ctx, in.WorkInput, "coordinate"); err != nil {
-		return p, err
-	}
-	if err = s.Store.StartForkBatch(ctx, f, *w.Fork, next, o, in.EvidenceVersion); err != nil {
-		return p, err
-	}
-	return s.Store.ForkProgress(ctx, f.Key())
+	return next, o, nil
 }
 
 // Runtime durations are calculated when status is requested, not in snapshots:
@@ -638,7 +694,7 @@ func queueMetrics(p ForkProgress, now int64) map[string]any {
 	oldest := int64(0)
 	for _, b := range p.Queue.Batches {
 		x := b.Progress
-		if x.Phase != "synced" && x.CreatedAt > 0 && (oldest == 0 || x.CreatedAt < oldest) {
+		if !queueBatchFinished(x) && x.CreatedAt > 0 && (oldest == 0 || x.CreatedAt < oldest) {
 			oldest = x.CreatedAt
 		}
 		r := map[string]any{"batch_id": x.BatchID, "phase": x.Phase, "pr": x.PR}

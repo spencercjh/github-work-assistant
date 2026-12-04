@@ -94,7 +94,10 @@ func latestForkTargetCheck(rows []map[string]any, policy ForkCommitPolicy, want 
 		}
 	}
 	if latest == nil || latest["head_sha"] != want.Head || latest["status"] != "completed" ||
-		latest["conclusion"] != "success" || latest["external_id"] != want.ExternalID {
+		latest["conclusion"] != "success" {
+		return 0, errors.New("the latest required CI check must succeed on the exact tested head")
+	}
+	if !policy.NativeCI && latest["external_id"] != want.ExternalID {
 		return 0, errors.New("the latest trusted target check must succeed for the exact tested head, base, tree, policy and mapping")
 	}
 	return maxID, nil

@@ -439,6 +439,42 @@ func TestScheduledForkResumesRetiredManualBatchWithoutChangingScope(t *testing.T
 	}
 }
 
+func TestRetiredSerialWindowCanRetryWhileEnablingQueue(t *testing.T) {
+	for _, paused := range []bool{false, true} {
+		name := "scheduled"
+		if paused {
+			name = "paused"
+		}
+		t.Run(name, func(t *testing.T) {
+			s, _, f := perCommitFixture(t)
+			anchor := time.Now().UTC().Truncate(time.Second)
+			f.Schedule = &ForkScheduleConfig{IntervalDays: 7, AnchorUTC: anchor.Format(time.RFC3339), MaxFirstParentItems: 1}
+			s.Config.Forks[0] = f
+			_, w := queueInput(t, s)
+			before := *w.Fork
+			in, _ := currentForkInput(t, s)
+			if _, err := s.RestartFork(t.Context(), in); err != nil {
+				t.Fatal(err)
+			}
+			s.Config.Forks[0].Queue = &ForkQueueConfig{MaxOpenPRs: 10}
+			if paused {
+				s.Config.Forks[0].Schedule = nil
+				in, _ = currentForkInput(t, s)
+				if _, err := s.StartForkBatch(t.Context(), ForkBatchInput{WorkInput: in, Count: 2, Reason: "Retry the already pinned serial slice."}); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := s.Collect(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			retry, err := s.Store.ForkProgress(t.Context(), f.Key())
+			if err != nil || retry.Queue != nil || retry.Round == before.Round || retry.Phase != "working" ||
+				!slices.Equal(retry.BatchSources, before.BatchSources) || *retry.ScheduleWindow != *before.ScheduleWindow {
+				t.Fatal("retired serial slice did not retry in its original window", retry, err)
+			}
+		})
+	}
+}
+
 func TestForkTargetGateUsesExactRulesAndLatestAppCheck(t *testing.T) {
 	head, base := strings.Repeat("a", 40), strings.Repeat("b", 40)
 	g, fixture := fakeGH(t, head, base)
@@ -484,6 +520,21 @@ func TestForkTargetGateUsesExactRulesAndLatestAppCheck(t *testing.T) {
 				t.Fatal(id, err)
 			}
 		})
+	}
+	unbound := row(1, 427, "success", "")
+	data[checkPath] = []any{map[string]any{"check_runs": []any{unbound}}}
+	writeFixture(t, fixture, data)
+	if _, err := g.checkForkTargetResult(ctx, f, want); err == nil {
+		t.Fatal("custom check accepted ordinary unbound CI")
+	}
+	f.Validation.NativeCI = true
+	if id, err := g.checkForkTargetResult(ctx, f, want); id != 1 || err != nil {
+		t.Fatal("native CI mode rejected the current named check from the pinned app", id, err)
+	}
+	data[checkPath] = []any{map[string]any{"check_runs": []any{unbound, row(2, 427, "skipped", "")}}}
+	writeFixture(t, fixture, data)
+	if _, err := g.checkForkTargetResult(ctx, f, want); err == nil {
+		t.Fatal("native CI mode accepted a skipped latest run")
 	}
 	obj(obj(rules[1])["parameters"])["strict_required_status_checks_policy"] = false
 	writeFixture(t, fixture, data)

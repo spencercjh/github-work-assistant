@@ -12,7 +12,14 @@ import (
 	"time"
 )
 
-const perCommitInstruction = "Map every entry in batch_sources in order, including side commits before the merge that introduced them. Port only the remaining integration change for a merge after its side commits, and document that change. Use one linear adapted commit and one full-SHA Upstream-Commit trailer for each ported entry. Skipped entries need an independent operator approval of the exact mapping and target. test-worktree runs the configured regression for every ported intermediate tree in its own worktree and writes the complete PR provenance. If all entries are approved skips, record the tested result with outcome accounted. Use a draft unless publication as ready is authorized."
+const perCommitInstruction = "Map every entry in batch_sources in order, including side commits before the merge that introduced them. Port only the remaining integration change for a merge after its side commits, and document that change. Use one linear adapted commit and one full-SHA Upstream-Commit trailer for each ported entry. Skipped entries need an independent operator approval of the exact mapping and target. test-worktree runs the configured regression for every ported intermediate tree in its own worktree and writes the complete PR provenance. If all entries are approved skips, record the tested result with outcome accounted."
+
+func forkCommitInstruction(queued bool) string {
+	if queued {
+		return perCommitInstruction + " Create each sync PR as ready for review."
+	}
+	return perCommitInstruction + " Use a draft unless publication as ready is authorized."
+}
 
 type ForkCommitPolicy struct {
 	Mode                string             `json:"mode"`
@@ -21,6 +28,7 @@ type ForkCommitPolicy struct {
 	TestCommands        [][]string         `json:"test_commands,omitempty"`
 	RequiredTargetCheck string             `json:"required_target_check"`
 	CheckAppID          int64              `json:"check_app_id"`
+	NativeCI            bool               `json:"native_ci,omitempty"`
 	SkipApprovals       []ForkSkipApproval `json:"skip_approvals,omitempty"`
 }
 

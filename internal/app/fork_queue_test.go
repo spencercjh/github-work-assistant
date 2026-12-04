@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Each branch is a separate simulated remote PR, with real local Git history
@@ -16,6 +18,7 @@ type queueRemote struct {
 	head, base, baseSHA, merge, body, check string
 	number                                  int
 	closed, merged                          bool
+	draft                                   bool
 }
 type queueSource struct {
 	*forkFixtureSource
@@ -46,6 +49,7 @@ func (q *queueSource) CollectFork(ctx context.Context, f ForkSpec, p ForkProgres
 	o.IntegrationTarget = q.target
 	if r != nil && r.number > 0 {
 		o.Objects["pull"]["base"] = r.base
+		o.Objects["pull"]["draft"] = r.draft
 		if r.base != f.Target.Branch {
 			o.MergeVerified = false
 		}
@@ -57,6 +61,10 @@ func newQueueFixture(t *testing.T) (*Service, *queueSource, *taskAPI, string) {
 	return newQueueFixtureMode(t, true)
 }
 func newQueueFixtureMode(t *testing.T, adapted bool) (*Service, *queueSource, *taskAPI, string) {
+	t.Helper()
+	return newQueueFixtureConfigured(t, adapted, nil)
+}
+func newQueueFixtureConfigured(t *testing.T, adapted bool, configure func(*Service, *queueSource, string)) (*Service, *queueSource, *taskAPI, string) {
 	t.Helper()
 	s, g, api := forkFixtureConfigured(t, adapted)
 	after := fixtureGit(t, g.repository, "", "rev-parse", g.upstream+"^")
@@ -77,6 +85,9 @@ func newQueueFixtureMode(t *testing.T, adapted bool) (*Service, *queueSource, *t
 	// on every backend, including MySQL's bounded metadata name column.
 	s.Config.Forks[0].ID = strings.Repeat("q", 48)
 	s.Config.Repositories[0].GitHubActions = []string{"push", "open-pr", "edit-pr", "merge", "retarget-pr"}
+	if configure != nil {
+		configure(s, q, after)
+	}
 	s.Raft.Config = s.Config
 	queueInput(t, s)
 	return s, q, api, after
@@ -106,10 +117,15 @@ func portQueue(t *testing.T, s *Service, q *queueSource) (ForkProgress, Workspac
 	}
 	head := w.Fork.Upstream
 	if w.Fork.SyncMode == adaptedBatches {
-		tree := fixtureGit(t, q.repository, "", "merge-tree", "--write-tree", w.Fork.InitialTarget, w.Fork.Upstream)
-		head = mappedCommit(t, q.repository, tree, w.Fork.InitialTarget, w.Fork.Upstream)
+		head = w.Fork.InitialTarget
+		var rows []ForkCommitMapping
+		for _, src := range forkMappingSources(w.Fork) {
+			tree := fixtureGit(t, q.repository, "", "merge-tree", "--write-tree", head, src)
+			head = mappedCommit(t, q.repository, tree, head, src)
+			rows = append(rows, ForkCommitMapping{Upstream: src, Commit: head, Status: "ported", Reason: "Preserve downstream offset."})
+		}
 		fixtureGit(t, ws.Path, "", "reset", "--hard", head)
-		writeMapping(t, ws.MappingFile, []ForkCommitMapping{{Upstream: w.Fork.Upstream, Commit: head, Status: "ported", Reason: "Preserve downstream offset."}})
+		writeMapping(t, ws.MappingFile, rows)
 	}
 	proof, err := s.TestWorkspace(t.Context(), in)
 	if err != nil || !proof.Passed {
@@ -276,6 +292,178 @@ func TestForkQueueStackSquashRebuildAndRecovery(t *testing.T) {
 		t.Fatal("drained queue could not return to serial mode")
 	}
 
+}
+
+type nativeCIQueueSource struct {
+	*queueSource
+}
+
+func (q nativeCIQueueSource) checkForkTargetRules(context.Context, ForkSpec) error { return nil }
+func (q nativeCIQueueSource) checkForkTargetResult(_ context.Context, f ForkSpec, want ForkTargetCheck) (int64, error) {
+	return latestForkTargetCheck([]map[string]any{{
+		"id": float64(1), "name": f.Validation.RequiredTargetCheck, "status": "completed", "head_sha": want.Head,
+		"app": map[string]any{"id": float64(f.Validation.CheckAppID)}, "conclusion": "success",
+	}}, *f.Validation, want)
+}
+
+func newScheduledValidatedQueue(t *testing.T, capacity, batchSize int) (*Service, *queueSource, string) {
+	t.Helper()
+	s, q, _, after := newQueueFixtureConfigured(t, true, func(s *Service, q *queueSource, after string) {
+		f := &s.Config.Forks[0]
+		f.StartAfter = after
+		f.Queue.MaxOpenPRs = capacity
+		f.Validation = &ForkCommitPolicy{Mode: "per_commit", Profile: "downstream", RequiredTargetCheck: "CI Required", CheckAppID: 15368, NativeCI: true}
+		now := time.Now().UTC().Truncate(time.Second)
+		f.Schedule = &ForkScheduleConfig{IntervalDays: 7, AnchorUTC: now.Format(time.RFC3339), MaxFirstParentItems: batchSize}
+		s.Config.Repositories[0].GitHubActions = []string{"push", "open-pr", "edit-pr", "retarget-pr", "review"}
+		s.GH = nativeCIQueueSource{q}
+		if err := s.Config.validateForks(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	return s, q, after
+}
+
+func TestScheduledPerCommitQueuePublishesSuccessorsWithoutWaitingForMerge(t *testing.T) {
+	s, q, after := newScheduledValidatedQueue(t, 2, 1)
+	f := &s.Config.Forks[0]
+
+	_, initial := queueInput(t, s)
+	a := *initial.Fork
+	window := *a.ScheduleWindow
+	if a.Queue == nil || a.BatchAfter != after || !slices.Equal(a.BatchSources, []string{a.Upstream}) || window.Through != q.upstream {
+		t.Fatal("initial batch or scheduled window missing", a)
+	}
+	b := publishQueue(t, s, q)
+	if b.ParentBatch != a.BatchID || b.TargetBranch != a.Branch || b.BatchAfter != a.Upstream || len(b.Queue.Batches) != 2 {
+		t.Fatal("scheduler did not prepare the successor while A was open", b)
+	}
+	q.upstream = syntheticCommit(t, q.repository, fixtureGit(t, q.repository, "", "rev-parse", q.upstream+"^{tree}"), q.upstream)
+	b = publishQueue(t, s, q)
+	if b.ValidatedCommits == nil || b.LastSuccess != "" || b.Queue.MergedThrough != "" || *b.ScheduleWindow != window ||
+		queueUnfinished(b) != 2 || b.Queue.PreparedThrough != b.Upstream {
+		t.Fatal("capacity or prepared cursor crossed the verification boundary", b)
+	}
+	f.Queue.MaxOpenPRs = 20
+	_, w := queueInput(t, s)
+	c := *w.Fork
+	if c.Upstream != window.Through || c.ParentBatch != b.BatchID || c.ValidatedHead != "" || *c.ScheduleWindow != window {
+		t.Fatal("growing the queue changed the cutoff or invalidated its passing predecessors", c)
+	}
+	a = selectQueue(t, s, a.BatchID)
+	if *a.ScheduleWindow != window || a.ValidatedCommits == nil {
+		t.Fatal("selecting an older PR lost the window or its proof", a)
+	}
+	in, _ := queueInput(t, s)
+	if _, err := s.CheckGitHubAction(t.Context(), GitHubActionInput{WorkInput: in, Action: "merge", Ref: "main", Head: a.ValidatedHead, Base: q.target}); err == nil {
+		t.Fatal("agent was granted merge authority")
+	}
+	remote := q.prs[a.Branch]
+	remote.merge = syntheticCommit(t, q.repository, a.ValidatedTree, q.target)
+	remote.closed, remote.merged, q.target = true, true, remote.merge
+	in, _ = queueInput(t, s)
+	if err := s.RecordWorkResult(t.Context(), WorkResult{WorkInput: in, ReportID: fixtureReport, Outcome: "merged", Summary: "Human squash matched the verified target and tree."}); err != nil {
+		t.Fatal(err)
+	}
+	_, w = queueInput(t, s)
+	done := *w.Fork
+	if done.Queue.MergedThrough != a.Upstream || done.TargetCheckRun != 1 || *done.ScheduleWindow != window {
+		t.Fatal("native CI did not allow registering exact tested squash", done)
+	}
+	b = selectQueue(t, s, b.BatchID)
+	in, _ = queueInput(t, s)
+	rebuilt, err := s.RebuildForkBatch(t.Context(), ForkQueueInput{WorkInput: in, Batch: b.BatchID})
+	if err != nil || rebuilt.ValidatedCommits != nil || rebuilt.TargetBranch != f.Target.Branch ||
+		!slices.Equal(rebuilt.BatchSources, b.BatchSources) || *rebuilt.ScheduleWindow != window {
+		t.Fatal("rebuild did not preserve the source and invalidate the old proof", rebuilt, err)
+	}
+}
+
+func TestScheduledQueueKeepsProofWhenUpstreamAdvances(t *testing.T) {
+	s, q, _ := newScheduledValidatedQueue(t, 2, 1)
+	publishQueue(t, s, q)
+	store := s.Store.(*Store)
+	s.Store = &expiredTestEvidenceStore{Persistence: store, store: store, afterInvalidation: func() {
+		tree := fixtureGit(t, q.repository, "", "rev-parse", q.upstream+"^{tree}")
+		q.upstream = syntheticCommit(t, q.repository, tree, q.upstream)
+	}}
+	p, _, proof := portQueue(t, s, q)
+	if proof.Commits == nil || p.ValidatedCommits == nil || p.ScheduleWindow.Through == q.upstream {
+		t.Fatal("live upstream progress replaced the pin or discarded the saved proof")
+	}
+}
+
+func TestQueuedSchedulePauseAndClosedWindow(t *testing.T) {
+	for _, pause := range []bool{false, true} {
+		t.Run(fmt.Sprintf("paused=%v", pause), func(t *testing.T) {
+			s, q, _ := newScheduledValidatedQueue(t, 3, 3)
+			p, ws, proof := portQueue(t, s, q)
+			body, err := os.ReadFile(proof.PRBodyFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			merge := syntheticCommit(t, q.repository, proof.Tree, q.target)
+			q.prs[p.Branch] = &queueRemote{head: ws.Head, base: "main", baseSHA: q.target, number: 101,
+				body: string(body), check: "success", merge: merge, closed: true, merged: true}
+			q.target = merge
+			in, _ := queueInput(t, s)
+			if err := s.RecordWorkResult(t.Context(), WorkResult{WorkInput: in, ReportID: fixtureReport, Outcome: "merged", Summary: "Human squash."}); err != nil {
+				t.Fatal(err)
+			}
+			if pause {
+				s.Config.Forks[0].Schedule = nil
+			}
+			_, before := queueInput(t, s)
+			if before.Fork.ScheduleWindow.Closed == pause {
+				t.Fatal("unexpected precondition for window closure")
+			}
+			tree := fixtureGit(t, q.repository, "", "rev-parse", q.upstream+"^{tree}")
+			q.upstream = syntheticCommit(t, q.repository, tree, q.upstream)
+			in, after := queueInput(t, s)
+			if before.CurrentVersion != after.CurrentVersion {
+				t.Fatal("future upstream commit changed the completed window's evidence")
+			}
+			if pause {
+				next, err := s.StartForkBatch(t.Context(), ForkBatchInput{WorkInput: in, Count: 1, Reason: "Resume manual queue."})
+				if err != nil || !next.ScheduleWindow.Closed || next.BatchAfter != p.Upstream || next.Upstream != q.upstream {
+					t.Fatal("verified paused window blocked manual work", next, err)
+				}
+			}
+		})
+	}
+}
+
+func TestScheduledQueueRequiresReadyPR(t *testing.T) {
+	s, q, _ := newScheduledValidatedQueue(t, 2, 1)
+	p, ws, proof := portQueue(t, s, q)
+	if !strings.Contains(ws.Verification, "Create each sync PR as ready for review.") {
+		t.Fatal(ws.Verification)
+	}
+	body, err := os.ReadFile(proof.PRBodyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr := &queueRemote{head: ws.Head, base: p.TargetBranch, baseSHA: p.InitialTarget, number: 101, body: string(body), check: "pending", draft: true}
+	q.prs[p.Branch] = pr
+	in, _ := queueInput(t, s)
+	report := WorkResult{WorkInput: in, ReportID: fixtureReport, Outcome: "changes-ready", Summary: "Ready for human review."}
+	if err := s.RecordWorkResult(t.Context(), report); err == nil {
+		t.Fatal("draft PR accepted")
+	}
+	pr.draft = false
+	report.WorkInput, _ = queueInput(t, s)
+	if err := s.RecordWorkResult(t.Context(), report); err != nil {
+		t.Fatal(err)
+	}
+	_, w := queueInput(t, s)
+	if w.Fork.ParentBatch != p.BatchID {
+		t.Fatal("ready PR did not permit its successor")
+	}
+	pr.draft = true
+	in, _ = queueInput(t, s)
+	if _, err := s.PrepareWorkspace(t.Context(), in, q.repository); err == nil {
+		t.Fatal("a predecessor converted to draft did not block its successor")
+	}
 }
 
 func TestForkQueueFailureAndMutationFences(t *testing.T) {
