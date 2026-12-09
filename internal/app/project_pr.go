@@ -15,22 +15,16 @@ import (
 // unassigned review task, so inviting a reviewer never transfers the writer's
 // task. Raft owns assignment; this record only fixes the PR's discussion.
 type projectPRTask struct {
-	Resource  string        `json:"resource"`
-	Identity  string        `json:"identity"`
-	Creator   string        `json:"creator"`
-	Server    string        `json:"server"`
-	Channel   string        `json:"channel"`
-	Batch     string        `json:"batch"`
-	PR        int           `json:"pr"`
-	CreatedAt int64         `json:"created_at"`
-	Request   prTaskRequest `json:"request"`
-	Task      *TaskDispatch `json:"task,omitempty"`
-}
-
-type prTaskRequest struct {
-	Channel string              `json:"channel"`
-	Tasks   []map[string]string `json:"tasks"`
-	Key     string              `json:"idempotencyKey"`
+	Resource  string            `json:"resource"`
+	Identity  string            `json:"identity"`
+	Creator   string            `json:"creator"`
+	Server    string            `json:"server"`
+	Channel   string            `json:"channel"`
+	Batch     string            `json:"batch"`
+	PR        int               `json:"pr"`
+	CreatedAt int64             `json:"created_at"`
+	Request   sharedTaskRequest `json:"request"`
+	Task      *TaskDispatch     `json:"task,omitempty"`
 }
 
 func projectPRTaskKey(key, channel string, pr int) string {
@@ -192,18 +186,11 @@ func (r *Raft) finishProjectPRTask(ctx context.Context, saved projectPRTask, ide
 	if err := r.checkTaskChannel(ctx, saved.Channel); err != nil {
 		return err
 	}
-	raw, _, err := r.request(ctx, "/internal/agent-api/tasks", saved.Request, r.Credential, false)
+	task, err := r.postSharedTask(ctx, saved.Request)
 	if err != nil {
 		return err
 	}
-	var result struct {
-		Tasks []TaskDispatch `json:"tasks"`
-	}
-	if json.Unmarshal(raw, &result) != nil || len(result.Tasks) != 1 {
-		return errors.New("Raft did not confirm one PR task")
-	}
-	result.Tasks[0].Channel = saved.Channel
-	saved.Task = &result.Tasks[0]
+	saved.Task = &task
 	_, err = r.Store.ProjectPRTask(ctx, saved.Resource, saved, true)
 	return err
 }
@@ -272,7 +259,7 @@ func (r *Raft) ensureProjectPRTasks(ctx context.Context, ev Event) error {
 		}
 		body += fmt.Sprintf("\n\n这是本 PR 的固定任务和讨论区，提交、CI 和协作更新会回到这里。用户可以在本 thread 邀请其他 agent 做 review，受邀者直接在这里讨论，不接管项目同步任务。需要保存正式评审结果时，由本任务的实际负责人认领后，使用自己的 --task、--executor 运行 verify-claim、work-context 和 link-task，再 record-contribution；其他评审者可由协调者关联独立工作项。此任务只授予评审工作项范围，不授予同步写入或合并权限，原作者不能自审。\n\nPR 结束后保留本任务与讨论，不为同一 PR 另建任务，也不自动恢复已完成任务。项目原有暂停安排继续生效。\n\n事件 ID：%s\n证据版本：%s\n批次：%s", ev.ID, ev.Version, collaborationID(&b))
 		next := projectPRTask{Resource: ev.Key, Identity: identity.Agent.ID, Creator: "@" + identity.Agent.Name, Server: identity.Server.ID, Channel: channel, Batch: collaborationID(&b), PR: b.PR, CreatedAt: time.Now().Unix()}
-		next.Request = prTaskRequest{Channel: channel, Tasks: []map[string]string{{"title": subject, "description": body}}, Key: projectPRTaskKey(ev.Key, channel, b.PR)}
+		next.Request = sharedTaskRequest{Channel: channel, Tasks: []map[string]string{{"title": subject, "description": body}}, Key: projectPRTaskKey(ev.Key, channel, b.PR)}
 		saved, err := r.Store.ProjectPRTask(ctx, ev.Key, next, false)
 		if err != nil {
 			return err

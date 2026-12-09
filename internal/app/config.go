@@ -31,6 +31,7 @@ type Config struct {
 	HistoryRetentionDays            int                   `json:"history_retention_days,omitempty"`
 	DatabaseDriver                  string                `json:"database_driver,omitempty"`
 	RaftMode                        string                `json:"raft_mode,omitempty"`
+	RaftTaskSources                 bool                  `json:"raft_task_sources,omitempty"`
 	ExternalAgent                   string                `json:"external_agent_id,omitempty"`
 	DeliveryTarget                  string                `json:"delivery_target,omitempty"`
 	Listen                          string                `json:"listen"`
