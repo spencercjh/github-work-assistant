@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -110,12 +111,12 @@ func TestQueueTestProjectionKeepsOwnFeedbackAndSourceContext(t *testing.T) {
 	queueSnapshot(selected, objects)
 	w := WorkContext{Fork: &selected, Snapshot: canonical(Snapshot{Objects: objects})}
 	before := string(canonical(w))
-	projection := forkTestSnapshot(w)
+	projection := forkTestSnapshot(w, "")
 	if string(canonical(w)) != before {
 		t.Fatal("test projection changed the full work context")
 	}
 	selected.Queue.Batches[0].Observation.Objects["comment:concurrent"] = map[string]any{"body": "A newer observation"}
-	if string(forkTestSnapshot(w)) != string(w.Snapshot) {
+	if string(forkTestSnapshot(w, "")) != string(w.Snapshot) {
 		t.Fatal("mixed snapshot and observation were projected")
 	}
 	delete(selected.Queue.Batches[0].Observation.Objects, "comment:concurrent")
@@ -123,12 +124,57 @@ func TestQueueTestProjectionKeepsOwnFeedbackAndSourceContext(t *testing.T) {
 	selected.Queue.Batches[0] = sibling
 	queueSnapshot(selected, objects)
 	w.Snapshot = canonical(Snapshot{Objects: objects})
-	if !forkTestEvidenceMatches(projection, forkTestSnapshot(w)) {
+	if !forkTestEvidenceMatches(projection, forkTestSnapshot(w, "")) {
 		t.Fatal("successful dependency CI invalidated the test tree")
 	}
 	objects["comment:own"]["body"] = "Unread current PR feedback"
 	w.Snapshot = canonical(Snapshot{Objects: objects})
-	if forkTestEvidenceMatches(projection, forkTestSnapshot(w)) {
+	if forkTestEvidenceMatches(projection, forkTestSnapshot(w, "")) {
 		t.Fatal("current PR feedback was hidden")
+	}
+}
+
+func TestReplacementTestProjectionKeepsStructuralEvidence(t *testing.T) {
+	oldHead := strings.Repeat("a", 40)
+	spec := ForkSpec{ID: "fixture", Queue: &ForkQueueConfig{MaxOpenPRs: 3}}
+	p := ForkProgress{BatchID: "selected", PR: 3, SyncMode: adaptedBatches, Queue: &ForkQueueState{}}
+	observation := ForkObservation{SyncHead: oldHead, Objects: Objects{
+		"pull":      {"head": oldHead, "state": "open", "merged": false, "mergeable": true, "conflict_status": "clean", "mergeable_state": "unstable"},
+		"check:e2e": {"status": "in_progress"},
+	}}
+	project := func(replacementFrom string) []byte {
+		p.Queue.Batches = []ForkQueuedBatch{{Progress: unqueuedProgress(p), Observation: observation}}
+		w := WorkContext{Fork: &p, Snapshot: forkSnapshot(spec, p, observation)}
+		return forkTestSnapshot(w, replacementFrom)
+	}
+	before, exactHeadBefore := project(oldHead), project("")
+	observation.Objects["check:e2e"] = map[string]any{"status": "completed", "conclusion": "success"}
+	observation.Objects["pull"]["mergeable_state"] = "clean"
+	if !forkTestEvidenceMatches(before, project(oldHead)) {
+		t.Fatal("successful checks on the old published head discarded the replacement test")
+	}
+	if forkTestEvidenceMatches(exactHeadBefore, project("")) {
+		t.Fatal("changed checks on the tested published head were hidden")
+	}
+	observation.Objects["check:e2e"]["conclusion"] = "failure"
+	if forkTestEvidenceMatches(before, project(oldHead)) {
+		t.Fatal("failed check on the old published head was hidden")
+	}
+	observation.Objects["check:e2e"]["conclusion"] = "success"
+	observation.Objects["review:late"] = map[string]any{"state": "CHANGES_REQUESTED"}
+	if forkTestEvidenceMatches(before, project(oldHead)) {
+		t.Fatal("a change request on the old published head was hidden")
+	}
+	delete(observation.Objects, "review:late")
+	observation.Objects["pull"]["mergeable"] = false
+	observation.Objects["pull"]["conflict_status"] = "conflicting"
+	if forkTestEvidenceMatches(before, project(oldHead)) {
+		t.Fatal("a merge conflict on the old published head was hidden")
+	}
+	observation.Objects["pull"]["mergeable"] = true
+	observation.Objects["pull"]["conflict_status"] = "clean"
+	observation.Target = strings.Repeat("b", 40)
+	if forkTestEvidenceMatches(before, project(oldHead)) {
+		t.Fatal("a new target was hidden")
 	}
 }
