@@ -52,6 +52,9 @@ type ciPullRequest struct {
 
 type ciWorkflowRun struct {
 	ID             int64           `json:"id"`
+	WorkflowID     int64           `json:"workflow_id"`
+	CheckSuiteID   int64           `json:"check_suite_id"`
+	RunNumber      int64           `json:"run_number"`
 	Attempt        int             `json:"run_attempt"`
 	Head           string          `json:"head_sha"`
 	Branch         string          `json:"head_branch"`
@@ -99,14 +102,20 @@ func (g GH) CIRetryState(ctx context.Context, repo string, runID, jobID int64) (
 	if json.Unmarshal(b, &job) != nil {
 		return run, job, errors.New("invalid workflow job response")
 	}
-	b, err = g.api(ctx, fmt.Sprintf("repos/%s/actions/runs/%d", repo, runID), false)
+	run, err = g.readCIWorkflowRun(ctx, repo, runID)
+	return run, job, err
+}
+
+func (g GH) readCIWorkflowRun(ctx context.Context, repo string, runID int64) (ciWorkflowRun, error) {
+	var run ciWorkflowRun
+	b, err := g.api(ctx, fmt.Sprintf("repos/%s/actions/runs/%d", repo, runID), false)
 	if err != nil {
-		return run, job, err
+		return run, err
 	}
 	if json.Unmarshal(b, &run) != nil {
-		return run, job, errors.New("invalid workflow run response")
+		return run, errors.New("invalid workflow run response")
 	}
-	return run, job, nil
+	return run, nil
 }
 
 func (s *Service) checkForkCIRetry(ctx context.Context, w WorkContext, in GitHubActionInput) (GitHubActionCheck, error) {

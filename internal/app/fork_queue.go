@@ -175,7 +175,8 @@ func queueRemoteFailure(objects Objects) bool {
 	}
 	latest := map[string]status{}
 	for key, row := range objects {
-		if strings.HasPrefix(key, "check:") && failed(row) {
+		supersededBy, _ := row["superseded_by_workflow_run"].(float64)
+		if strings.HasPrefix(key, "check:") && !(supersededBy > 0) && failed(row) {
 			return true
 		}
 		if !strings.HasPrefix(key, "status:") {
