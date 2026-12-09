@@ -24,7 +24,11 @@ func TestQueueChecksSupersedeOnlyVerifiedCancelledWorkflow(t *testing.T) {
 	oldRun := run(10, 20, 30, "completed", "cancelled")
 	newRun := run(11, 21, 31, "in_progress", "")
 	check := func(run ciWorkflowRun, id int, name, conclusion string) map[string]any {
-		return map[string]any{"id": float64(id), "name": name, "conclusion": conclusion, "head_sha": head,
+		status := "completed"
+		if conclusion == "" {
+			status = "in_progress"
+		}
+		return map[string]any{"id": float64(id), "name": name, "status": status, "conclusion": conclusion, "head_sha": head,
 			"app":         map[string]any{"id": float64(policy.CheckAppID), "slug": "github-actions"},
 			"check_suite": map[string]any{"id": float64(run.CheckSuiteID)},
 			"details_url": fmt.Sprintf("https://github.com/%s/actions/runs/%d/job/%d", repo, run.ID, id)}
@@ -65,6 +69,38 @@ func TestQueueChecksSupersedeOnlyVerifiedCancelledWorkflow(t *testing.T) {
 		{"actual lint failure is not cancellation", func(_ map[int64]ciWorkflowRun, rows []map[string]any) {
 			rows[0]["name"] = "lint"
 		}, map[float64]float64{101: 11}, true},
+		{"same job passed in the replacement run", func(_ map[int64]ciWorkflowRun, rows []map[string]any) {
+			rows[0]["name"], rows[0]["conclusion"] = "cleanup", "cancelled"
+			rows[1]["conclusion"] = "failure"
+			rows[2]["status"], rows[2]["conclusion"] = "completed", "success"
+		}, map[float64]float64{100: 11, 101: 11}, false},
+		{"cancelled run with no cancelled job rows", func(_ map[int64]ciWorkflowRun, rows []map[string]any) {
+			rows[1]["conclusion"] = "failure"
+			rows[2]["status"], rows[2]["conclusion"] = "completed", "success"
+		}, map[float64]float64{100: 11, 101: 11}, false},
+		{"same job still running in the replacement run", func(_ map[int64]ciWorkflowRun, rows []map[string]any) {
+			rows[1]["conclusion"] = "failure"
+		}, map[float64]float64{100: 11}, true},
+		{"different job passed in the replacement run", func(_ map[int64]ciWorkflowRun, rows []map[string]any) {
+			rows[1]["conclusion"] = "failure"
+			rows[2]["name"], rows[2]["status"], rows[2]["conclusion"] = "lint", "completed", "success"
+		}, map[float64]float64{100: 11}, true},
+		{"same job failed in the replacement run", func(_ map[int64]ciWorkflowRun, rows []map[string]any) {
+			rows[1]["conclusion"] = "failure"
+			rows[2]["status"], rows[2]["conclusion"] = "completed", "failure"
+		}, map[float64]float64{100: 11}, true},
+		{"ambiguous job name in the cancelled run", func(_ map[int64]ciWorkflowRun, rows []map[string]any) {
+			rows[0]["name"] = "compile"
+			rows[1]["conclusion"] = "failure"
+			rows[2]["status"], rows[2]["conclusion"] = "completed", "success"
+		}, nil, true},
+		{"old job belongs to a completed failed run", func(runs map[int64]ciWorkflowRun, rows []map[string]any) {
+			r := runs[10]
+			r.Conclusion = "failure"
+			runs[10] = r
+			rows[1]["conclusion"] = "failure"
+			rows[2]["status"], rows[2]["conclusion"] = "completed", "success"
+		}, nil, true},
 		{"separate app is not a replacement", func(_ map[int64]ciWorkflowRun, rows []map[string]any) {
 			obj(rows[2]["app"])["id"] = float64(123)
 		}, nil, true},
