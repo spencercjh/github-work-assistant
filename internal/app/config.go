@@ -44,6 +44,8 @@ type Config struct {
 	GitHubLogin                     string                `json:"github_login"`
 	Watches                         []Watch               `json:"watches"`
 	PollSeconds                     int                   `json:"poll_seconds"`
+	DeliverySeconds                 int                   `json:"delivery_seconds,omitempty"`
+	ForkTargetPollSeconds           int                   `json:"fork_target_poll_seconds,omitempty"`
 	Discover                        bool                  `json:"discover_notifications"`
 	NotifyTarget                    string                `json:"notify_target"`
 	DecisionMaker                   string                `json:"decision_maker,omitempty"`
@@ -126,6 +128,12 @@ func LoadConfig(path string) (Config, error) {
 
 	if c.PollSeconds < 60 {
 		return c, errors.New("poll_seconds must be at least 60")
+	}
+	if c.DeliverySeconds < 0 || c.DeliverySeconds > 3600 {
+		return c, errors.New("delivery_seconds must be 0..3600")
+	}
+	if c.ForkTargetPollSeconds != 0 && (c.ForkTargetPollSeconds < 15 || c.ForkTargetPollSeconds > 3600) {
+		return c, errors.New("fork_target_poll_seconds must be 0 or 15..3600")
 	}
 	identities := []string{c.ServerID, c.GitHubLogin}
 	origins := []string{c.RaftAPI}

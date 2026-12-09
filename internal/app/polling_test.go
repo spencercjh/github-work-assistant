@@ -3,12 +3,146 @@ package app
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+type blockedCollector struct {
+	GitHub
+	started chan struct{}
+}
+
+func (g blockedCollector) CheckIdentity(ctx context.Context) error {
+	close(g.started)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestLoopDeliversWhileCollectionIsBlocked(t *testing.T) {
+	store := freshTestStore(t)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/internal/agent-api/context":
+			io.WriteString(w, `{"agent":{"id":"sender-id","name":"collector","external":true},"server":{"id":"server-id"},"credential":{"capabilities":["read","send"]}}`)
+		case "/internal/agent-api/send":
+			io.WriteString(w, `{"ok":true,"state":"sent","messageId":"11111111-1111-1111-1111-111111111111"}`)
+		default:
+			t.Errorf("unexpected Raft endpoint %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer api.Close()
+
+	watch := Watch{Repo: "example/fixture", Number: 1}
+	c := Config{
+		Watches: []Watch{watch}, PollSeconds: 60, DeliverySeconds: 1,
+		RaftMode: "external", RaftAPI: api.URL, ExternalAgent: "sender-id", ServerID: "server-id",
+		DeliveryTarget: "dm:@worker~agent",
+	}
+	g := blockedCollector{started: make(chan struct{})}
+	s := &Service{
+		Config: c, Store: store, GH: g,
+		Raft: &Raft{Config: c, Credential: "sk_agent_local_fixture", HTTP: api.Client(), Store: store},
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.Loop(ctx)
+	}()
+	defer func() { cancel(); <-done }()
+
+	select {
+	case <-g.started:
+	case <-ctx.Done():
+		t.Fatal("collection did not start")
+	}
+	id, err := store.Observe(ctx, watch.Key(), []byte(`{"title":"generated independently while collecting"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			t.Fatal("independent event did not reach Raft before collection completed")
+		case <-ticker.C:
+			ev, err := store.Event(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ev.State == "accepted" {
+				return
+			}
+		}
+	}
+}
+
+type targetProbeStore struct {
+	Persistence
+	progress ForkProgress
+}
+
+func (s targetProbeStore) ForkProgress(context.Context, string) (ForkProgress, error) {
+	return s.progress, nil
+}
+
+type targetProbeSource struct {
+	GitHub
+	target BranchRef
+	head   string
+	reads  int
+}
+
+func (g *targetProbeSource) branchHead(_ context.Context, target BranchRef) (string, error) {
+	if target != g.target {
+		return "", errors.New("unexpected target branch")
+	}
+	g.reads++
+	return g.head, nil
+}
+
+func TestCollectionWakesEarlyWhenQueueIntegrationTargetMoves(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		base, squash := strings.Repeat("a", 40), strings.Repeat("b", 40)
+		target := BranchRef{Repo: "example/fixture", Branch: "integration"}
+		g := &targetProbeSource{target: target, head: base}
+		s := &Service{
+			Config: Config{
+				PollSeconds: 60, ForkTargetPollSeconds: 15,
+				Forks: []ForkSpec{{ID: "fixture", Target: target, Queue: &ForkQueueConfig{}}},
+			},
+			Store: targetProbeStore{progress: ForkProgress{
+				BatchID: "selected", Queue: &ForkQueueState{Batches: []ForkQueuedBatch{
+					{Progress: ForkProgress{BatchID: "oldest", PR: 286, Phase: "awaiting-review"},
+						Observation: ForkObservation{IntegrationTarget: base}},
+					{Progress: ForkProgress{BatchID: "selected", Phase: "working"}},
+				}},
+			}},
+			GH: g,
+		}
+		start := time.Now()
+		if !s.waitForCollection(t.Context(), nil) || time.Since(start) != time.Minute || g.reads == 0 {
+			t.Fatal("unchanged target did not keep the normal collection cadence")
+		}
+		g.head = squash
+		start = time.Now()
+		if !s.waitForCollection(t.Context(), nil) || time.Since(start) != 15*time.Second {
+			t.Fatal("integration branch movement did not trigger early collection")
+		}
+		if p, _ := s.Store.ForkProgress(t.Context(), "fork:fixture"); p.Queue.MergedThrough != "" {
+			t.Fatal("a target probe must not verify a merge or move the cursor")
+		}
+	})
+}
 
 func terminalPollFixture(t *testing.T, pull bool) (*Service, string, func() int) {
 	t.Helper()
