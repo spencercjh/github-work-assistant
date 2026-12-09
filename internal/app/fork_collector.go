@@ -162,7 +162,11 @@ func (g GH) CollectFork(ctx context.Context, f ForkSpec, p ForkProgress) (ForkOb
 			if p.PR != 0 && p.PR != o.PR {
 				return o, errors.New("sync PR identity changed")
 			}
-			body, err := g.collect(ctx, Watch{f.Target.Repo, o.PR}, true)
+			var queueCI *ForkCommitPolicy
+			if f.Queue != nil && f.Validation != nil && f.Validation.NativeCI {
+				queueCI = f.Validation
+			}
+			body, err := g.collect(ctx, Watch{f.Target.Repo, o.PR}, true, queueCI)
 			if err != nil {
 				return o, err
 			}

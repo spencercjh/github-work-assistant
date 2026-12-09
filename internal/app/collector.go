@@ -126,11 +126,11 @@ func normalizeRow(kind string, row map[string]any) (string, map[string]any, bool
 	return kind + ":" + id, n, true
 }
 func (g GH) Collect(ctx context.Context, w Watch) ([]byte, error) {
-	return g.collect(ctx, w, false)
+	return g.collect(ctx, w, false, nil)
 }
 
 // Merge commit evidence belongs to fork verification, not ordinary PR changes.
-func (g GH) collect(ctx context.Context, w Watch, mergeEvidence bool) ([]byte, error) {
+func (g GH) collect(ctx context.Context, w Watch, mergeEvidence bool, queueCI *ForkCommitPolicy) ([]byte, error) {
 	classification, e := g.RepositoryClassification(ctx, w.Repo)
 	if e != nil {
 		return nil, e
@@ -197,9 +197,16 @@ func (g GH) collect(ctx context.Context, w Watch, mergeEvidence bool) ([]byte, e
 		if e != nil {
 			return nil, e
 		}
+		var superseded map[float64]float64
+		if s.kind == "check" && queueCI != nil {
+			superseded = supersededQueueChecks(ctx, w, objects["pull"], rows, *queueCI, g.readCIWorkflowRun)
+		}
 		for _, row := range rows {
 			k, n, allowed := normalizeRow(s.kind, row)
 			if allowed {
+				if id, ok := row["id"].(float64); ok && superseded[id] > 0 {
+					n["superseded_by_workflow_run"] = superseded[id]
+				}
 				objects[k] = n
 			}
 		}

@@ -69,6 +69,43 @@ func unqueuedProgress(p ForkProgress) ForkProgress {
 func queueBatchFinished(p ForkProgress) bool {
 	return p.Phase == "synced" || p.Phase == "accounted"
 }
+
+// A changed integration ref warrants a full collection. The probe alone
+// cannot establish which PR merged or update any proof or queue cursor.
+func (s *Service) forkQueueTargetChanged(ctx context.Context) (bool, error) {
+	source, ok := s.GH.(interface {
+		branchHead(context.Context, BranchRef) (string, error)
+	})
+	if !ok {
+		return false, nil
+	}
+	for _, f := range s.Config.Forks {
+		if f.Queue == nil {
+			continue
+		}
+		p, err := s.Store.ForkProgress(ctx, f.Key())
+		if err != nil {
+			return false, err
+		}
+		i := queueIndex(p, queueHead(p))
+		if i < 0 {
+			continue
+		}
+		head := p.Queue.Batches[i]
+		if head.Progress.PR == 0 || head.Observation.IntegrationTarget == "" {
+			continue
+		}
+		live, err := source.branchHead(ctx, f.Target)
+		if err != nil {
+			return false, err
+		}
+		if live != head.Observation.IntegrationTarget {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func queueIndex(p ForkProgress, id string) int {
 	if p.Queue == nil {
 		return -1
@@ -138,7 +175,8 @@ func queueRemoteFailure(objects Objects) bool {
 	}
 	latest := map[string]status{}
 	for key, row := range objects {
-		if strings.HasPrefix(key, "check:") && failed(row) {
+		supersededBy, _ := row["superseded_by_workflow_run"].(float64)
+		if strings.HasPrefix(key, "check:") && !(supersededBy > 0) && failed(row) {
 			return true
 		}
 		if !strings.HasPrefix(key, "status:") {

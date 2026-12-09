@@ -119,13 +119,15 @@ func (s *Service) Collect(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 func (s *Service) Deliver(ctx context.Context) error {
-	var errs []error
-	if err := s.ReconcileTaskCompletion(ctx); err != nil {
-		if errors.Is(err, ErrGitHubRateLimited) {
-			return err
-		}
-		errs = append(errs, err)
+	err := s.ReconcileTaskCompletion(ctx)
+	if errors.Is(err, ErrGitHubRateLimited) {
+		return err
 	}
+	return errors.Join(err, s.deliverEvents(ctx))
+}
+
+func (s *Service) deliverEvents(ctx context.Context) error {
+	var errs []error
 	events := []Event{}
 	for offset := 0; len(events) < 100; offset += 100 {
 		page, err := s.Store.EventsPage(ctx, true, offset)
@@ -134,6 +136,9 @@ func (s *Service) Deliver(ctx context.Context) error {
 		}
 		for _, ev := range page {
 			if err := s.checkAccess(ctx, ev.Key); err != nil {
+				if errors.Is(err, ErrGitHubRateLimited) {
+					return errors.Join(append(errs, err)...)
+				}
 				if !errors.Is(err, ErrWorkDenied) {
 					errs = append(errs, err)
 				}
@@ -150,6 +155,9 @@ func (s *Service) Deliver(ctx context.Context) error {
 	}
 	for _, ev := range events {
 		if err := s.checkAccess(ctx, ev.Key); err != nil {
+			if errors.Is(err, ErrGitHubRateLimited) {
+				return errors.Join(append(errs, err)...)
+			}
 			if !errors.Is(err, ErrWorkDenied) {
 				errs = append(errs, err)
 			}
@@ -165,7 +173,30 @@ func (s *Service) Deliver(ctx context.Context) error {
 	}
 	return errors.Join(errs...)
 }
+
+func (s *Service) deliveryLoop(ctx context.Context, interval time.Duration) {
+	for ctx.Err() == nil {
+		c, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		err := s.deliverEvents(c)
+		cancel()
+		if err != nil && ctx.Err() == nil {
+			log.Printf("delivery: %s", err)
+		}
+		if !waitForPoll(ctx, interval, err) {
+			return
+		}
+	}
+}
+
 func (s *Service) Loop(ctx context.Context) {
+	if s.Config.DeliverySeconds > 0 {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.deliveryLoop(ctx, time.Duration(s.Config.DeliverySeconds)*time.Second)
+		}()
+		defer func() { <-done }()
+	}
 	var nextCleanup time.Time
 	for {
 		c, cancel := context.WithTimeout(ctx, 10*time.Minute)
@@ -178,7 +209,13 @@ func (s *Service) Loop(ctx context.Context) {
 		// Delivery also performs GitHub authorization reads. Preserve the queue
 		// and wait for the next cycle instead of continuing after a quota failure.
 		if !errors.Is(collectErr, ErrGitHubRateLimited) {
-			if e := s.Deliver(c); e != nil {
+			deliver := s.Deliver
+			if s.Config.DeliverySeconds > 0 {
+				// The independent worker sends events. Keep lifecycle reconciliation
+				// on the collection cadence to avoid extra GitHub and Raft reads.
+				deliver = s.ReconcileTaskCompletion
+			}
+			if e := deliver(c); e != nil {
 				log.Printf("delivery: %s", e)
 			}
 		}
@@ -193,17 +230,59 @@ func (s *Service) Loop(ctx context.Context) {
 				nextCleanup = time.Now().Add(time.Hour)
 			}
 		}
-		wait := time.Duration(s.Config.PollSeconds) * time.Second
-		var limited *GitHubRateLimitError
-		if errors.As(collectErr, &limited) {
-			wait = max(wait, time.Until(time.Unix(limited.Until, 0)))
+		if !s.waitForCollection(ctx, collectErr) {
+			return
 		}
-		timer := time.NewTimer(wait)
+	}
+}
+
+func pollDelay(interval time.Duration, err error) time.Duration {
+	var limited *GitHubRateLimitError
+	if errors.As(err, &limited) {
+		return max(interval, time.Until(time.Unix(limited.Until, 0)))
+	}
+	return interval
+}
+
+func waitForPoll(ctx context.Context, interval time.Duration, err error) bool {
+	timer := time.NewTimer(pollDelay(interval, err))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (s *Service) waitForCollection(ctx context.Context, collectErr error) bool {
+	interval := time.Duration(s.Config.PollSeconds) * time.Second
+	if s.Config.ForkTargetPollSeconds == 0 || collectErr != nil {
+		return waitForPoll(ctx, interval, collectErr)
+	}
+	full := time.NewTimer(interval)
+	defer full.Stop()
+	probe := time.NewTicker(time.Duration(s.Config.ForkTargetPollSeconds) * time.Second)
+	defer probe.Stop()
+	for {
 		select {
 		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
+			return false
+		case <-full.C:
+			return true
+		case <-probe.C:
+			c, cancel := context.WithTimeout(ctx, 10*time.Second)
+			changed, err := s.forkQueueTargetChanged(c)
+			cancel()
+			if errors.Is(err, ErrGitHubRateLimited) {
+				return waitForPoll(ctx, interval, err)
+			}
+			if err != nil {
+				log.Printf("fork target probe: %s", err)
+			}
+			if changed {
+				return true
+			}
 		}
 	}
 }

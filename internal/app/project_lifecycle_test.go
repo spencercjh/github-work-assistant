@@ -145,6 +145,42 @@ func TestProjectPRCompletionRequiresVerifiedMergeAndLiveScope(t *testing.T) {
 	}
 }
 
+func TestProjectMergedPRCompletionClosesUnclaimedTaskAlongsidePausedTask(t *testing.T) {
+	s, q, api, first, paused := lifecycleProject(t)
+	mergeQueue(t, s, q, first.BatchID)
+	appendQueue(t, s, "")
+	second := publishQueue(t, s, q)
+	unclaimed := prDiscussionItem(t, s, second)
+	mergeQueue(t, s, q, second.BatchID)
+	in, w := queueInput(t, s)
+
+	original := api.tasks[paused.Task.MessageID]
+	original.Status = "backlog"
+	api.tasks[paused.Task.MessageID] = original
+	state := api.tasks[unclaimed.Task.MessageID]
+	state.Status, state.Owner, state.OwnerType = "todo", "", ""
+	api.tasks[unclaimed.Task.MessageID] = state
+
+	result, err := s.FinishWork(t.Context(), in, func(_ context.Context, task TaskDispatch, status string) error {
+		if task != unclaimed.Task || status != "done" {
+			t.Fatalf("unexpected task update: %+v %s", task, status)
+		}
+		api.mu.Lock()
+		defer api.mu.Unlock()
+		state := api.tasks[task.MessageID]
+		state.Status = status
+		api.tasks[task.MessageID] = state
+		return nil
+	})
+	if err == nil || result.Status != "in_progress" || len(result.PRTasks) != 1 || result.PRTasks[0].Task != unclaimed.Task {
+		t.Fatal("the paused task must remain held while the unclaimed PR task closes", result, err)
+	}
+	pending, err := s.Store.PendingPRCompletions(t.Context(), w.Event.Key)
+	if err != nil || len(pending) != 1 || pending[0].PR != first.PR {
+		t.Fatal("only the paused task should remain pending", pending, err)
+	}
+}
+
 func TestProjectStatusDeliveryIsScopedDurableAndPrivate(t *testing.T) {
 	s, q, api, first, task := lifecycleProject(t)
 	appendQueue(t, s, "")

@@ -157,6 +157,7 @@ func (s *Service) CompleteMergedPRTasks(ctx context.Context, in WorkInput, updat
 		return nil, err
 	}
 	var finished []TaskFinish
+	var held []error
 	for _, c := range pending {
 		if err = s.Raft.verifyTaskOwner(ctx, root.Channel, root.Number, root.MessageID, in.Executor); err != nil {
 			return finished, err
@@ -181,8 +182,10 @@ func (s *Service) CompleteMergedPRTasks(ctx context.Context, in WorkInput, updat
 			return finished, err
 		}
 		if state.Status != "done" {
-			if state.OwnerType == "user" || !slices.Contains([]string{"in_progress", "in_review"}, state.Status) {
-				return finished, errors.New("PR task is paused, unclaimed or human-owned; inspect the discussion before completing it")
+			unclaimed := state.Status == "todo" && state.Owner == "" && state.OwnerType == ""
+			if state.OwnerType == "user" || (!unclaimed && !slices.Contains([]string{"in_progress", "in_review"}, state.Status)) {
+				held = append(held, fmt.Errorf("PR task #%d is paused or human-owned; inspect its discussion before completing it", r.Task.Number))
+				continue
 			}
 			before := state
 			if err = s.Raft.verifyTaskOwner(ctx, root.Channel, root.Number, root.MessageID, in.Executor); err != nil {
@@ -203,7 +206,7 @@ func (s *Service) CompleteMergedPRTasks(ctx context.Context, in WorkInput, updat
 		}
 		finished = append(finished, TaskFinish{Task: *r.Task, Status: "done"})
 	}
-	return finished, nil
+	return finished, errors.Join(held...)
 }
 
 func projectStatusMessage(status ForkWorkStatus) string {
