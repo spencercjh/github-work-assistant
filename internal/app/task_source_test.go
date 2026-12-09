@@ -10,6 +10,7 @@ import (
 func TestSharedTaskSourceSurvivesTaskRetry(t *testing.T) {
 	const sourceID = "aa111111-1111-4111-8111-111111111111"
 	const taskID = "bb222222-2222-4222-8222-222222222222"
+	const title = "同步 PR 101 · Support device B"
 	sourceAttempts, taskAttempts := 0, 0
 	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		switch req.URL.Path {
@@ -19,7 +20,7 @@ func TestSharedTaskSourceSurvivesTaskRetry(t *testing.T) {
 			sourceAttempts++
 			var body map[string]string
 			if json.NewDecoder(req.Body).Decode(&body) != nil || body["target"] != "#fixture" ||
-				body["content"] != "Private work" || body["idempotencyKey"] != "task-key:source" {
+				body["content"] != title || body["idempotencyKey"] != "task-key:source" {
 				t.Error("unexpected source message request")
 				w.WriteHeader(http.StatusBadRequest)
 				return
@@ -37,7 +38,7 @@ func TestSharedTaskSourceSurvivesTaskRetry(t *testing.T) {
 			var body sharedTaskRequest
 			if json.NewDecoder(req.Body).Decode(&body) != nil || body.Channel != "#fixture" || body.Key != "task-key" ||
 				len(body.Tasks) != 1 || body.Tasks[0]["source_message_id"] != sourceID ||
-				body.Tasks[0]["description"] != "Stored original description" {
+				body.Tasks[0]["description"] != "Stored original description" || body.Tasks[0]["title"] != title {
 				t.Error("unexpected sourced task request")
 				w.WriteHeader(http.StatusBadRequest)
 				return
@@ -57,8 +58,12 @@ func TestSharedTaskSourceSurvivesTaskRetry(t *testing.T) {
 	defer remote.Close()
 
 	raft := Raft{Config: Config{RaftAPI: remote.URL, RaftTaskSources: true}, HTTP: remote.Client(), Credential: "sk_agent_fixture"}
+	batch := ForkQueuedBatch{
+		Progress:    ForkProgress{PR: 101},
+		Observation: ForkObservation{Objects: Objects{"issue": {"title": "Support device B"}}},
+	}
 	request := sharedTaskRequest{Channel: "#fixture", Key: "task-key", Tasks: []map[string]string{{
-		"title": "Private work", "description": "Stored original description",
+		"title": descriptiveProjectPRTitle(t.Context(), ForkSpec{}, batch, false), "description": "Stored original description",
 	}}}
 	if _, err := raft.postSharedTask(t.Context(), request); err == nil {
 		t.Fatal("first create succeeded despite the temporary remote failure")
