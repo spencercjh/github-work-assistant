@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -254,8 +255,12 @@ func (r *Raft) ensureProjectPRTasks(ctx context.Context, ev Event) error {
 		channel := r.Config.DeliveryTargetFor(ev.Key)
 		subject := fmt.Sprintf("同步 PR %d · %s", b.PR, spec.Target.Repo)
 		body := fmt.Sprintf("[查看同步 PR](https://github.com/%s/pull/%d)", spec.Target.Repo, b.PR)
-		if (snapshot.Classification == "private" || payload.Classification == "private" || batch.Observation.Classification == "private") && !r.Config.PrivateNotificationDetails {
+		redacted := (snapshot.Classification == "private" || payload.Classification == "private" || batch.Observation.Classification == "private") && !r.Config.PrivateNotificationDetails
+		if redacted {
 			subject, body = "私有同步 PR", "PR 详情请从本机工作上下文读取。"
+		}
+		if r.Config.ForkPRTitleChannels[spec.ID] == channel {
+			subject = descriptiveProjectPRTitle(ctx, spec, batch, redacted)
 		}
 		body += fmt.Sprintf("\n\n这是本 PR 的固定任务和讨论区，提交、CI 和协作更新会回到这里。用户可以在本 thread 邀请其他 agent 做 review，受邀者直接在这里讨论，不接管项目同步任务。需要保存正式评审结果时，由本任务的实际负责人认领后，使用自己的 --task、--executor 运行 verify-claim、work-context 和 link-task，再 record-contribution；其他评审者可由协调者关联独立工作项。此任务只授予评审工作项范围，不授予同步写入或合并权限，原作者不能自审。\n\nPR 结束后保留本任务与讨论，不为同一 PR 另建任务，也不自动恢复已完成任务。项目原有暂停安排继续生效。\n\n事件 ID：%s\n证据版本：%s\n批次：%s", ev.ID, ev.Version, collaborationID(&b))
 		next := projectPRTask{Resource: ev.Key, Identity: identity.Agent.ID, Creator: "@" + identity.Agent.Name, Server: identity.Server.ID, Channel: channel, Batch: collaborationID(&b), PR: b.PR, CreatedAt: time.Now().Unix()}
@@ -271,4 +276,27 @@ func (r *Raft) ensureProjectPRTasks(ctx context.Context, ev Event) error {
 		}
 	}
 	return nil
+}
+
+func descriptiveProjectPRTitle(ctx context.Context, spec ForkSpec, batch ForkQueuedBatch, redacted bool) string {
+	title := fmt.Sprintf("同步 PR %d", batch.Progress.PR)
+	detail := ""
+	if !redacted {
+		detail = str(batch.Observation.Objects["issue"]["title"])
+	} else if slices.Contains(batch.Observation.PrivateRepos, strings.ToLower(spec.Target.Repo)) &&
+		!slices.Contains(batch.Observation.PrivateRepos, strings.ToLower(spec.Upstream.Repo)) {
+		// The collector classified both repositories. In a redacted project,
+		// read the public source commit only. Keep the private PR title local.
+		repo := spec.queueGitSpec().LocalRepository
+		upstream := batch.Progress.Upstream
+		if repo != "" && shaRE.MatchString(upstream) {
+			if subject, err := gitLocal(ctx, repo, "show", "-s", "--no-show-signature", "--format=%s", upstream); err == nil {
+				detail = subject
+			}
+		}
+	}
+	if detail = noticeText(detail, 180); detail != "" {
+		title += " · " + detail
+	}
+	return title
 }

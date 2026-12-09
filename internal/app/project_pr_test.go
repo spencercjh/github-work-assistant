@@ -8,6 +8,32 @@ import (
 	"time"
 )
 
+func TestDescriptiveProjectPRTitleKeepsPrivateDetailsRedacted(t *testing.T) {
+	s, git, _, _ := newQueueFixture(t)
+	spec := s.Config.Forks[0]
+	title := fixtureGit(t, git.repository, "", "show", "-s", "--format=%s", git.upstream)
+	if title == "" {
+		t.Fatal("missing fixture commit title")
+	}
+	batch := ForkQueuedBatch{
+		Progress: ForkProgress{PR: 101, Upstream: git.upstream},
+		Observation: ForkObservation{
+			PrivateRepos: []string{spec.Target.Repo},
+			Objects:      Objects{"issue": {"title": "Private title\n@worker #hidden"}},
+		},
+	}
+	if got := descriptiveProjectPRTitle(t.Context(), spec, batch, true); got != "同步 PR 101 · "+noticeText(title, 180) {
+		t.Fatalf("redacted title = %q", got)
+	}
+	batch.Observation.PrivateRepos = append(batch.Observation.PrivateRepos, spec.Upstream.Repo)
+	if got := descriptiveProjectPRTitle(t.Context(), spec, batch, true); got != "同步 PR 101" {
+		t.Fatalf("title from a private upstream = %q", got)
+	}
+	if got := descriptiveProjectPRTitle(t.Context(), spec, batch, false); got != "同步 PR 101 · Private title ＠worker ＃hidden" {
+		t.Fatalf("detailed title = %q", got)
+	}
+}
+
 func prDiscussionItem(t *testing.T, s *Service, p ForkProgress) ForkWorkItem {
 	t.Helper()
 	c, err := s.Store.ForkCollaboration(t.Context(), s.Config.Forks[0].Key(), collaborationID(&p), s.Config.Forks[0].Channel)

@@ -21,6 +21,7 @@ type Watch struct {
 }
 type Config struct {
 	ForkBranchReplacements []ForkBranchReplacement `json:"fork_branch_replacements,omitempty"`
+	ForkPRTitleChannels    map[string]string       `json:"fork_pr_title_channels,omitempty"`
 
 	ForkProofRecoveries             []ForkProofRecovery   `json:"fork_proof_recoveries,omitempty"`
 	ForkCIRetries                   []ForkCIRetry         `json:"fork_ci_retries,omitempty"`
@@ -193,6 +194,12 @@ func LoadConfig(path string) (Config, error) {
 	}
 	if err := c.validateForks(); err != nil {
 		return c, err
+	}
+	for id, channel := range c.ForkPRTitleChannels {
+		key := "fork:" + id
+		if !c.Project(key) || channel != c.DeliveryTargetFor(key) {
+			return c, errors.New("fork_pr_title_channels requires a configured fork and its exact project channel")
+		}
 	}
 	return c, nil
 }
