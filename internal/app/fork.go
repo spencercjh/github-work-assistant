@@ -164,6 +164,9 @@ func (c Config) validateForks() error {
 	if err := c.validateForkProofRecoveries(); err != nil {
 		return err
 	}
+	if err := c.validateForkBranchReplacements(); err != nil {
+		return err
+	}
 	return c.validateForkCIRetries()
 }
 

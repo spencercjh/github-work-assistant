@@ -20,6 +20,8 @@ type Watch struct {
 	Number int    `json:"number"`
 }
 type Config struct {
+	ForkBranchReplacements []ForkBranchReplacement `json:"fork_branch_replacements,omitempty"`
+
 	ForkProofRecoveries             []ForkProofRecovery   `json:"fork_proof_recoveries,omitempty"`
 	ForkCIRetries                   []ForkCIRetry         `json:"fork_ci_retries,omitempty"`
 	Forks                           []ForkSpec            `json:"forks,omitempty"`

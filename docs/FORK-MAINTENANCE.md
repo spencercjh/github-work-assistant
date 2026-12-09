@@ -353,6 +353,10 @@ work=(--event "$EVENT_ID" --executor "$EXECUTOR"
 
 三个值都必须与当前轮次匹配，且仍需 `push` 权限和新测试证明。`check-github-action --action push` 成功时返回 `expected_remote_head`，执行者必须用 `--force-with-lease=refs/heads/<branch>:<expected_remote_head>` 推送原始上游 SHA。远端变化时停止；不能用无条件 `--force` 或扩大到其他分支。替换完成并结束本轮后移除该授权；修改指引会使旧测试证明失效。
 
+对 `adapted-batches` 队列，在实例配置的顶层 `fork_branch_replacements` 数组中添加授权。每条授权需要 `fork_id`、PR 编号 `pr`、生成的同步分支 `branch`，以及三个完整提交 SHA。`base` 是当前受测目标，`from` 是测试开始时观察到的远端分支提交，`to` 是通过验证的候选提交。
+
+运行 `check-config` 并加载配置。核对 `check-github-action --action push` 返回的 `expected_remote_head` 后，使用上文的显式租约更新原分支。添加或移除这项授权时，符合当前验证条件的记录继续适用。PR 关闭、目标更新或远端分支离开 `from` 后，原授权失效。发布后移除已用完的授权。
+
 ## 等待与恢复
 
 | 情况 | 行为 |
