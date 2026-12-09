@@ -430,7 +430,11 @@ func (s *Service) TestWorkspace(ctx context.Context, in WorkInput) (result Works
 	// Queue siblings may receive CI and review feedback while this tree is
 	// tested. Source/dependency facts and live authority remain pinned; writes
 	// still require the complete, current observation after saving the proof.
-	testedSnapshot := forkTestSnapshot(w)
+	replacementFrom := p.PendingPublishFrom
+	if replacementFrom == result.Head {
+		replacementFrom = ""
+	}
+	testedSnapshot := forkTestSnapshot(w, replacementFrom)
 	w, err = s.RefreshWorkContext(ctx, in.EventID)
 	if err != nil {
 		return result, err
@@ -438,7 +442,7 @@ func (s *Service) TestWorkspace(ctx context.Context, in WorkInput) (result Works
 	if err = s.checkWorkAuthority(ctx, &w, in, "test"); err != nil {
 		return result, err
 	}
-	if !forkTestEvidenceMatches(testedSnapshot, forkTestSnapshot(w)) {
+	if !forkTestEvidenceMatches(testedSnapshot, forkTestSnapshot(w, replacementFrom)) {
 		return result, ErrStaleWork
 	}
 	if err = requireForkWork(w, in); err != nil {
@@ -522,10 +526,10 @@ func (s *Service) testForkCandidate(ctx context.Context, candidate Workspace, co
 }
 
 // Only the in-memory test comparison uses this projection. Persisted snapshots,
-// event versions and write checks retain every PR's complete feedback. A sibling
-// report or successful CI completion does not change the tree under test, while
-// queueWorkAllowed still rejects failed or closed predecessors after refresh.
-func forkTestSnapshot(w WorkContext) []byte {
+// event versions and write checks retain every PR's complete feedback. Sibling
+// activity and successful checks on the old published head do not change a
+// replacement's test tree. The refreshed snapshot still gates subsequent writes.
+func forkTestSnapshot(w WorkContext, replacementFrom string) []byte {
 	if w.Fork == nil || w.Fork.Queue == nil {
 		return w.Snapshot
 	}
@@ -534,7 +538,11 @@ func forkTestSnapshot(w WorkContext) []byte {
 		return w.Snapshot
 	}
 	for _, batch := range w.Fork.Queue.Batches {
-		if batch.Progress.BatchID == w.Fork.BatchID {
+		selected := batch.Progress.BatchID == w.Fork.BatchID
+		pull := batch.Observation.Objects["pull"]
+		if selected && (batch.Progress.SyncMode != adaptedBatches || batch.Progress.PR <= 0 ||
+			!shaRE.MatchString(replacementFrom) || batch.Observation.SyncHead != replacementFrom ||
+			pull["head"] != replacementFrom || pull["state"] != "open" || pull["merged"] != false) {
 			continue
 		}
 		entry := snapshot.Objects["queue:"+batch.Progress.BatchID]
@@ -550,8 +558,22 @@ func forkTestSnapshot(w WorkContext) []byte {
 		if json.Unmarshal(canonical(batch.Observation), &observation) != nil {
 			return w.Snapshot
 		}
-		for key := range observation.Objects {
+		if selected && (snapshot.Objects["fork"]["batch_id"] != batch.Progress.BatchID ||
+			!bytes.Equal(canonical(snapshot.Objects["pull"]), canonical(observation.Objects["pull"]))) {
+			return w.Snapshot
+		}
+		for key, row := range observation.Objects {
 			kind, _, _ := strings.Cut(key, ":")
+			if selected {
+				if kind == "check" && replacementCheckPendingOrPassing(row) {
+					if !bytes.Equal(canonical(snapshot.Objects[key]), canonical(row)) {
+						return w.Snapshot
+					}
+					delete(observation.Objects, key)
+					delete(snapshot.Objects, key)
+				}
+				continue
+			}
 			if (kind == "review" || kind == "timeline") && strings.EqualFold(str(observation.Objects[key]["state"]), "CHANGES_REQUESTED") {
 				continue
 			}
@@ -559,13 +581,31 @@ func forkTestSnapshot(w WorkContext) []byte {
 				delete(observation.Objects, key)
 			}
 		}
-		pull := observation.Objects["pull"]
-		if pull["mergeable"] == true && pull["conflict_status"] == "clean" && slices.Contains([]string{"clean", "unstable", "blocked", "has_hooks"}, str(pull["mergeable_state"])) {
+		pull = observation.Objects["pull"]
+		mergeableState := str(pull["mergeable_state"])
+		cleanMergeability := mergeableState == "clean" || mergeableState == "unstable"
+		if !selected {
+			cleanMergeability = cleanMergeability || mergeableState == "blocked" || mergeableState == "has_hooks"
+		}
+		if pull["mergeable"] == true && pull["conflict_status"] == "clean" && cleanMergeability {
 			delete(pull, "mergeable_state")
+			if selected {
+				delete(snapshot.Objects["pull"], "mergeable_state")
+			}
 		}
 		entry["evidence"] = queueObservationEvidence(batch.Progress, observation)
 	}
 	return canonical(snapshot)
+}
+
+func replacementCheckPendingOrPassing(row map[string]any) bool {
+	switch str(row["status"]) {
+	case "queued", "in_progress":
+		return row["conclusion"] == nil || row["conclusion"] == ""
+	case "completed":
+		return row["conclusion"] == "success"
+	}
+	return false
 }
 
 func forkTestEvidenceMatches(tested, current []byte) bool {

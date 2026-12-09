@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -11,6 +12,10 @@ func TestQueuedBranchReplacementPreservesPredecessorProof(t *testing.T) {
 	first := publishQueue(t, s, source)
 	appendQueue(t, s, "")
 	second := publishQueue(t, s, source)
+	remote := &queueValidationSource{queueSource: source, branch: second.Branch, extra: Objects{
+		"check:old-e2e": {"status": "in_progress"},
+	}}
+	s.GH = remote
 	in, w := queueInput(t, s)
 	workspace, err := s.PrepareWorkspace(t.Context(), in, source.repository)
 	if err != nil {
@@ -24,9 +29,17 @@ func TestQueuedBranchReplacementPreservesPredecessorProof(t *testing.T) {
 	writeMapping(t, workspace.MappingFile, []ForkCommitMapping{{
 		Upstream: second.Upstream, Commit: candidate, Status: "ported", Reason: "Refine the adapted change.",
 	}})
+	store := s.Store.(*Store)
+	s.Store = &expiredTestEvidenceStore{Persistence: store, store: store, afterInvalidation: func() {
+		remote.extra["check:old-e2e"] = map[string]any{"status": "completed", "conclusion": "success"}
+		remote.extra["check:old-required"] = map[string]any{"status": "completed", "conclusion": "success"}
+	}}
 	proof, err := s.TestWorkspace(t.Context(), in)
 	if err != nil || !proof.Passed {
 		t.Fatal(proof, err)
+	}
+	if _, err = s.CheckWork(t.Context(), in); !errors.Is(err, ErrStaleWork) {
+		t.Fatal("the local test proof authorized stale GitHub work", err)
 	}
 
 	in, w = queueInput(t, s)
