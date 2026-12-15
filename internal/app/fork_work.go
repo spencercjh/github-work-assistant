@@ -46,13 +46,14 @@ func (s *Service) checkForkAction(ctx context.Context, w WorkContext, in GitHubA
 	f, _ := s.Config.Fork(w.Event.Key)
 	p, facts := w.Fork, forkFacts(w)
 	targetBranch := forkTargetBranch(f, *p)
+	finalAction := in.Action == "merge" || in.Action == "request-review"
 	var snapshot Snapshot
 	_ = json.Unmarshal(w.Snapshot, &snapshot)
 	pull := snapshot.Objects["pull"]
 	if !shaRE.MatchString(in.Head) || in.Base != str(facts["target_sha"]) {
 		return result, ErrStaleWork
 	}
-	if in.Action == "push" || in.Action == "open-pr" || in.Action == "merge" || in.Action == "resolve-review-thread" || in.Action == "retarget-pr" || (p.SyncMode == adaptedBatches && in.Action == "edit-pr") {
+	if in.Action == "push" || in.Action == "open-pr" || finalAction || in.Action == "resolve-review-thread" || in.Action == "retarget-pr" || (p.SyncMode == adaptedBatches && in.Action == "edit-pr") {
 		if p.ValidatedHead != in.Head || p.ValidatedGuide != in.GuideVersion || p.ValidatedBase != in.Base || !validForkProofHead(*p) || !shaRE.MatchString(p.ValidatedTree) || (f.Validation != nil && !forkCommitProofMatches(*p, false)) {
 			return result, errors.New("run test-worktree for this commit, target and guide before writing")
 		}
@@ -72,10 +73,10 @@ func (s *Service) checkForkAction(ctx context.Context, w WorkContext, in GitHubA
 	}
 	if p.SyncMode == adaptedBatches {
 		body := in.Body
-		if in.Action == "merge" {
+		if finalAction {
 			body = str(snapshot.Objects["issue"]["body"])
 		}
-		if in.Action == "open-pr" || in.Action == "edit-pr" || in.Action == "merge" {
+		if in.Action == "open-pr" || in.Action == "edit-pr" || finalAction {
 			if err := checkProvenanceBody(body, p.ValidatedPRSection); err != nil {
 				return result, err
 			}
@@ -83,7 +84,7 @@ func (s *Service) checkForkAction(ctx context.Context, w WorkContext, in GitHubA
 	}
 	replacementHead := ""
 	wantRef := p.Branch
-	if in.Action == "merge" {
+	if finalAction {
 		wantRef = f.Target.Branch
 	}
 	if in.Ref != wantRef {
@@ -93,7 +94,7 @@ func (s *Service) checkForkAction(ctx context.Context, w WorkContext, in GitHubA
 	// for metadata and merge checks; Base still fences the live target and the
 	// validation proof above. Never replace the proof's tested base with PRBase.
 	prBase := in.Base
-	if (in.Action == "edit-pr" || in.Action == "merge") && in.PRBase != "" {
+	if (in.Action == "edit-pr" || finalAction) && in.PRBase != "" {
 		prBase = in.PRBase
 	}
 	switch in.Action {
@@ -138,7 +139,7 @@ func (s *Service) checkForkAction(ctx context.Context, w WorkContext, in GitHubA
 			return result, errors.New("retarget requires the exact rebuilt and published PR, captured old target and observed PR base")
 		}
 		return GitHubActionCheck{GitHubActionInput: in, Repository: f.Target.Repo, Number: p.PR, Permitted: true, Branch: p.Branch, TargetBranch: targetBranch, EditableFields: []string{"base"}, Verification: "Only change this PR's base to target_branch after re-reading its head, old base and PR base SHA. Verify the remote result, refresh CI and require independent review of the new tested head AND target. This check performs no write and grants no merge or publication permission."}, nil
-	case "merge":
+	case "merge", "request-review":
 		if p.Queue != nil {
 			if p.BatchID != queueHead(*p) || targetBranch != f.Target.Branch || p.ParentBatch != "" {
 				return result, errors.New("only the first unfinished batch rebuilt onto the integration branch may merge")
@@ -153,6 +154,13 @@ func (s *Service) checkForkAction(ctx context.Context, w WorkContext, in GitHubA
 		if pull["base_sha"] != prBase {
 			return result, errors.New("PR base revision differs; refresh context and pass the observed PR base as pr_base while keeping base at the current tested target")
 		}
+		if policy := w.Guide.QueueApproval; policy != nil {
+			if err := policy.check(w, f, in, snapshot.Objects); err != nil {
+				return result, err
+			}
+		} else if in.Action == "request-review" {
+			return result, ErrWorkDenied
+		}
 	case "comment", "review", "close":
 		if p.PR == 0 || pull["head"] != in.Head {
 			return result, ErrStaleWork
@@ -160,10 +168,13 @@ func (s *Service) checkForkAction(ctx context.Context, w WorkContext, in GitHubA
 	default:
 		return result, ErrWorkDenied
 	}
-	if f.Validation != nil && (in.Action == "push" || in.Action == "open-pr" || in.Action == "merge") {
-		if _, err := s.requireForkTargetGate(ctx, f, p, in.Action == "merge"); err != nil {
+	if f.Validation != nil && (in.Action == "push" || in.Action == "open-pr" || finalAction) {
+		if _, err := s.requireForkTargetGate(ctx, f, p, finalAction); err != nil {
 			return result, err
 		}
+	}
+	if in.Action == "request-review" {
+		return GitHubActionCheck{GitHubActionInput: in, Repository: f.Target.Repo, Number: p.PR, Branch: p.Branch, TargetBranch: targetBranch, Permitted: true, Reviewers: w.Guide.QueueApproval.Reviewers, Verification: "Only request the listed human reviewers on this exact PR. Skip existing requests and approvals. No merge permission."}, nil
 	}
 	mergeMethod := "a merge commit"
 	if p.SyncMode == adaptedBatches {

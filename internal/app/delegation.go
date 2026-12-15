@@ -51,7 +51,8 @@ func (s *Service) RequestWork(ctx context.Context, eventID, requestID, reason st
 }
 
 type GitHubActionCheck struct {
-	ExpectedRemoteHead string `json:"expected_remote_head,omitempty"`
+	Reviewers          []string `json:"reviewers,omitempty"`
+	ExpectedRemoteHead string   `json:"expected_remote_head,omitempty"`
 	GitHubActionInput
 	Repository     string   `json:"repository"`
 	Number         int      `json:"number"`
@@ -106,7 +107,7 @@ func (s *Service) CheckGitHubAction(ctx context.Context, in GitHubActionInput) (
 	if w.Fork != nil {
 		return s.checkForkAction(ctx, w, in)
 	}
-	if in.Action == "retarget-pr" {
+	if in.Action == "retarget-pr" || in.Action == "request-review" || (w.Guide.QueueApproval != nil && in.Action == "merge") {
 		return result, ErrWorkDenied
 	}
 	var snapshot Snapshot
