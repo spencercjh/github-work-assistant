@@ -51,6 +51,7 @@ func (s *Service) RequestWork(ctx context.Context, eventID, requestID, reason st
 }
 
 type GitHubActionCheck struct {
+	ExpectedBodyHash   string   `json:"expected_body_sha256,omitempty"`
 	Reviewers          []string `json:"reviewers,omitempty"`
 	ExpectedRemoteHead string   `json:"expected_remote_head,omitempty"`
 	GitHubActionInput
@@ -70,8 +71,10 @@ func (s *Service) CheckGitHubAction(ctx context.Context, in GitHubActionInput) (
 	if err := checkPRBodySize(in.Body); err != nil {
 		return result, err
 	}
-	if _, err := s.RefreshWorkContext(ctx, in.EventID); err != nil {
-		return result, err
+	if in.Action != "edit-provenance" {
+		if _, err := s.RefreshWorkContext(ctx, in.EventID); err != nil {
+			return result, err
+		}
 	}
 	operation := "write"
 	if in.Action == "review" {
@@ -100,6 +103,12 @@ func (s *Service) CheckGitHubAction(ctx context.Context, in GitHubActionInput) (
 			return result, ErrWorkDenied
 		}
 		return s.checkForkAction(ctx, w, in)
+	}
+	if in.Action == "edit-provenance" {
+		if !slices.Contains(w.Guide.GitHubActions, "edit-pr") {
+			return result, ErrWorkDenied
+		}
+		return s.checkProvenanceEdit(ctx, w, in)
 	}
 	if !slices.Contains(w.Guide.GitHubActions, in.Action) {
 		return result, ErrWorkDenied
