@@ -386,8 +386,16 @@ func (s *Service) TestWorkspace(ctx context.Context, in WorkInput) (result Works
 	}
 	var resolution *SyncMergeResolution
 	var commits *ForkCommitProof
+	var review *batchSkipApproval
 	if f.Validation != nil {
-		commits, result.Tree, err = s.testForkCommits(ctx, f.Validation, workspace, rows, mappingHash, w.Guide.TestCommands, output)
+		policy := *f.Validation
+		if policy.skipApproval(workspace.Base, mappingHash) == nil && slices.ContainsFunc(rows, func(row ForkCommitMapping) bool { return row.Status != "ported" }) {
+			review = s.Config.batchApproval(f, round, workspace, mappingHash)
+			if review != nil {
+				policy.SkipApprovals = []ForkSkipApproval{review.ForkSkipApproval}
+			}
+		}
+		commits, result.Tree, err = s.testForkCommits(ctx, &policy, workspace, rows, mappingHash, w.Guide.TestCommands, output)
 	} else {
 		expectedTree := ""
 		if p.SyncMode == "" && result.Head != p.Upstream {
@@ -454,6 +462,12 @@ func (s *Service) TestWorkspace(ctx context.Context, in WorkInput) (result Works
 	p = *w.Fork
 	if p.Validation == nil || p.Validation.ID != result.Attempt || p.Validation.State != "running" {
 		return result, ErrStaleWork
+	}
+	if review != nil {
+		current := s.Config.batchApproval(f, round, source, mappingHash)
+		if current == nil || *current != *review || result.Tree != review.Tree {
+			return result, errors.New("batch skip approval changed or does not match tested tree")
+		}
 	}
 	p.ValidatedHead, p.ValidatedBase, p.ValidatedTree, p.ValidatedGuide, p.TestLog, p.TestLogHash = result.Head, result.Base, result.Tree, in.GuideVersion, result.Log, result.LogHash
 	p.ValidatedMapping, p.ValidatedPRSection = mappingHash, prSection
