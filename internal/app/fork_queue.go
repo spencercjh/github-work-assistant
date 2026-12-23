@@ -322,7 +322,7 @@ func (s *Service) collectForkQueue(ctx context.Context, f ForkSpec, expected For
 			return ErrStaleWork
 		}
 		integration, upstream = main, o.Upstream
-		p := planFork(f, b.Progress, o, time.Now().Unix())
+		p := planForkObservation(f, b.Progress, o, time.Now().Unix(), b.Progress.BatchID == expected.BatchID)
 		if !queueBatchFinished(p) {
 			reason := ""
 			if p.InitialTarget != o.Target && !o.MergeVerified {
