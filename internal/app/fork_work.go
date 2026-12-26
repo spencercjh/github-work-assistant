@@ -94,7 +94,7 @@ func (s *Service) checkForkAction(ctx context.Context, w WorkContext, in GitHubA
 	// for metadata and merge checks; Base still fences the live target and the
 	// validation proof above. Never replace the proof's tested base with PRBase.
 	prBase := in.Base
-	if (in.Action == "edit-pr" || finalAction) && in.PRBase != "" {
+	if (in.Action == "edit-pr" || in.Action == "merge") && in.PRBase != "" {
 		prBase = in.PRBase
 	}
 	switch in.Action {
