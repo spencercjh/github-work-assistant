@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"slices"
 	"strings"
 	"time"
 )
@@ -95,7 +94,7 @@ func (s *Service) checkForkAction(ctx context.Context, w WorkContext, in GitHubA
 	// for metadata and merge checks; Base still fences the live target and the
 	// validation proof above. Never replace the proof's tested base with PRBase.
 	prBase := in.Base
-	if (in.Action == "edit-pr" || finalAction) && in.PRBase != "" {
+	if (in.Action == "edit-pr" || in.Action == "merge") && in.PRBase != "" {
 		prBase = in.PRBase
 	}
 	switch in.Action {
@@ -229,7 +228,7 @@ func (s *Service) recordForkResult(ctx context.Context, w WorkContext, in WorkRe
 	effectiveOutcome := in.Outcome
 	f, _ := s.Config.Fork(w.Event.Key)
 	if in.ReviewOnly {
-		if a := w.Guide.QueueApproval; a != nil && slices.Contains(w.Guide.GitHubActions, "request-review") {
+		if requiresReviewRequests(w) {
 			check := GitHubActionInput{WorkInput: in.WorkInput, Action: "request-review", Ref: f.Target.Branch, Head: p.ValidatedHead, Base: p.ValidatedBase}
 			decision, err := s.checkForkAction(ctx, w, check)
 			if err != nil {

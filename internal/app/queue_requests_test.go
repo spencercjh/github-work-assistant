@@ -118,7 +118,8 @@ func (q *reviewSource) CollectFork(ctx context.Context, f ForkSpec, p ForkProgre
 	return o, err
 }
 
-func TestReviewRequestReadback(t *testing.T) {
+func reviewQueue(t *testing.T) (*Service, *reviewSource, *projectAPI, ForkProgress, string) {
+	t.Helper()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "view")
 	if err := os.WriteFile(filepath.Join(dir, "stamp"), []byte(`#!/bin/sh
@@ -144,6 +145,34 @@ cat "$VIEW"
 	s.GH = remote
 	appendQueue(t, s, after)
 	p := publishQueue(t, s, q)
+	return s, remote, api, p, path
+}
+
+func TestReviewOnlyOnSuccessor(t *testing.T) {
+	s, remote, _, first, path := reviewQueue(t)
+	view := stampView(first)
+	view["reviewRequests"] = []any{stampRow(first)}
+	if err := os.WriteFile(path, canonical(view), 0600); err != nil {
+		t.Fatal(err)
+	}
+	appendQueue(t, s, "")
+	second := publishQueue(t, s, remote.queueSource)
+	in, w := queueInput(t, s)
+	if second.ParentBatch != first.BatchID || w.Fork.BatchID != second.BatchID || queueHead(*w.Fork) != first.BatchID {
+		t.Fatal("expected a published successor")
+	}
+	if err := s.recordForkResult(t.Context(), w, WorkResult{WorkInput: in, ReviewOnly: true, Outcome: "needs-decision", ReportID: projectReport, Summary: "Prepared successor awaits human review."}); err != nil {
+		t.Fatal(err)
+	}
+	in, _ = queueInput(t, s)
+	if _, err := s.CheckGitHubAction(t.Context(), GitHubActionInput{WorkInput: in, Action: "request-review", Ref: second.TargetBranch, Head: second.ValidatedHead, Base: second.ValidatedBase}); err == nil {
+		t.Fatal("successor gained review request authority")
+	}
+}
+
+func TestReviewRequestReadback(t *testing.T) {
+	s, remote, api, p, path := reviewQueue(t)
+	a := requestPolicy()
 	f := s.Config.Forks[0]
 	item := prDiscussionItem(t, s, p)
 	task := item.Task.MessageID
@@ -244,4 +273,26 @@ func TestReviewRequestPrivateAlert(t *testing.T) {
 			t.Fatal(notice, err)
 		}
 	}
+}
+
+func TestReviewRequestsAfterFix(t *testing.T) {
+	a := requestPolicy()
+	a.StampReviewers = nil
+	head := strings.Repeat("a", 40)
+	p := ForkProgress{ValidatedHead: head, GenerationAt: 10}
+	old := map[string]any{"actor": "first", "id": float64(1), "state": "CHANGES_REQUESTED", "submitted_at": "1970-01-01T00:00:01Z", "commit_id": strings.Repeat("b", 40)}
+	objects := Objects{"pull": {"requested_reviewers": []string{}}, "review:1": old}
+	check := func(want string) {
+		t.Helper()
+		if r := a.observeRequests(t.Context(), "example/fixture", p, objects); r.State != want {
+			t.Fatalf("want %s, got %+v", want, r)
+		}
+	}
+	check("missing")
+	objects["review:2"] = map[string]any{"actor": "second", "id": float64(2), "state": "APPROVED", "submitted_at": "1970-01-01T00:00:20Z", "commit_id": head}
+	check("blocked")
+	old["state"] = "DISMISSED"
+	check("approved")
+	old["submitted_at"] = nil
+	check("unknown")
 }

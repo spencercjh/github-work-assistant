@@ -7,6 +7,7 @@ import (
 	"io"
 	"os/exec"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -29,6 +30,14 @@ func (r ReviewRequests) object() map[string]any {
 	var status map[string]any
 	_ = json.Unmarshal(canonical(r), &status)
 	return status
+}
+
+// Descendants may record preparation while the head awaits a decision.
+// Only the oldest unfinished entry can request integration review.
+func requiresReviewRequests(w WorkContext) bool {
+	p, a := w.Fork, w.Guide.QueueApproval
+	return a != nil && p != nil && p.Queue != nil && p.BatchID == queueHead(*p) &&
+		p.ParentBatch == "" && p.TargetBranch == a.Branch && slices.Contains(w.Guide.GitHubActions, "request-review")
 }
 
 func readStampPR(ctx context.Context, repo string, number int) ([]byte, error) {

@@ -357,12 +357,12 @@ func (s *Service) requireIndependentReviewer(ctx context.Context, w WorkContext,
 	if sameExecutor(state, in.Executor) {
 		return errors.New("review approval requires an independent executor")
 	}
+	if w.Collaboration.hasSyncActor(in.Executor) {
+		return errors.New("a synchronization contributor cannot approve its own batch after handoff")
+	}
 	for _, other := range w.Collaboration.Items {
 		if other.Kind != "sync" && other.Kind != "coordinate" {
 			continue
-		}
-		if slices.Contains(other.Actors, in.Executor) {
-			return errors.New("a synchronization contributor cannot approve its own batch after handoff")
 		}
 		if other.Revoked {
 			continue // Historical actors remain authoritative after task deletion.

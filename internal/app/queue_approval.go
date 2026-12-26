@@ -42,16 +42,16 @@ func (a QueueApproval) valid() bool {
 	return true
 }
 
-// Only a current, non-dismissed decision on this commit counts. Comments,
-// requested reviewers and successful checks are not human decisions.
+// Resolve the last decision per maintainer across the entire PR before
+// applying the revision fence. A push never dismisses a change request.
 func (a QueueApproval) decision(objects Objects, head string, generation int64) string {
-	approved := false
+	var approved, unresolved, rejectedHead bool
 	for _, user := range a.Reviewers {
 		var last time.Time
 		var lastID float64
-		var decision string
+		var decision, commit string
 		for k, r := range objects {
-			if !strings.HasPrefix(k, "review:") || !strings.EqualFold(str(r["actor"]), user) || r["commit_id"] != head {
+			if !strings.HasPrefix(k, "review:") || !strings.EqualFold(str(r["actor"]), user) {
 				continue
 			}
 			state := str(r["state"])
@@ -59,29 +59,48 @@ func (a QueueApproval) decision(objects Objects, head string, generation int64) 
 				continue
 			}
 			id, ok := r["id"].(float64)
-			if !ok || id <= 0 || id >= 1<<53 || float64(int64(id)) != id {
-				return "unknown"
-			}
 			when, err := time.Parse(time.RFC3339, str(r["submitted_at"]))
-			if err != nil {
+			if !ok || id <= 0 || id >= 1<<53 || float64(int64(id)) != id || err != nil {
 				return "unknown"
-			}
-			if when.Unix() < generation {
-				continue
 			}
 			if when.After(last) || (when.Equal(last) && id > lastID) {
-				last, lastID, decision = when, id, state
+				last, lastID, decision, commit = when, id, state, str(r["commit_id"])
 			}
 		}
-		if decision == "CHANGES_REQUESTED" {
-			return "blocked"
+		switch decision {
+		case "CHANGES_REQUESTED":
+			if !shaRE.MatchString(commit) {
+				return "unknown"
+			}
+			unresolved = true
+			rejectedHead = rejectedHead || commit == head
+		case "APPROVED":
+			approved = approved || (commit == head && last.Unix() >= generation)
 		}
-		approved = approved || decision == "APPROVED"
+	}
+	// Invite again only after a new fix, and never re-invite a maintainer
+	// who already approved this revision while another objection is open.
+	if rejectedHead || (unresolved && approved) {
+		return "blocked"
 	}
 	if approved {
 		return "approved"
 	}
 	return "undecided"
+}
+
+func (c ForkCollaboration) hasSyncActor(executor string) bool {
+	for _, item := range c.Items {
+		if item.Kind != "sync" && item.Kind != "coordinate" {
+			continue
+		}
+		for _, actor := range item.Actors {
+			if strings.EqualFold(actor, executor) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (a QueueApproval) check(w WorkContext, f ForkSpec, in GitHubActionInput, objects Objects) error {
@@ -105,7 +124,7 @@ func (a QueueApproval) check(w WorkContext, f ForkSpec, in GitHubActionInput, ob
 		if i.Result.Outcome == "changes-requested" {
 			return errors.New("resolve the current independent review before proceeding")
 		}
-		if i.PRDiscussion && i.PR == p.PR && i.Result.Outcome == "approved" && i.Result.Executor != "" && !strings.EqualFold(i.Result.Executor, in.Executor) {
+		if i.PRDiscussion && i.PR == p.PR && i.Result.Outcome == "approved" && i.Result.Executor != "" && !strings.EqualFold(i.Result.Executor, in.Executor) && !w.Collaboration.hasSyncActor(i.Result.Executor) {
 			reviewed = true
 		}
 	}

@@ -86,7 +86,7 @@ python3 "$SYNC" run --context-file "$PRIVATE_CONTEXT" --retry-stale record-work-
 
 等待检查用 `waiting`；验证缺失、检查失败或未决范围用 `needs-decision`，写清问题位置和谁负责决定。只有验证和检查满足要求、仅等待人工审阅或合入时，才用 `changes-ready` 或 `needs-decision --review-only`。后者仍受原准备检查约束，不豁免 CI，也不自动解除暂停；后续批次通过队列检查后可以继续准备。
 
-队首启用 `queue_approval` 和 `request-review` 时，先核实当前提交的独立批准和 CI。刷新并读取 `snapshot.objects["review-requests"]`，用 `check-github-action --action request-review` 检查权限。只在 `permitted=true` 时按返回名单发送。先用本人身份通过 `stamp pr review-request` 邀请 `stamp_reviewers`，重新检查后再补 GitHub 的 `reviewers`。每次发送、超时或重启后都先回读。只有 `pending` 可登记仅等待人工审阅，`approved` 停止邀请，状态不明时通知负责人。详见 `docs/FORK-QUEUE.md`。
+队首启用 `queue_approval` 和 `request-review` 时，先核实当前提交的独立批准和 CI。刷新并读取 `snapshot.objects["review-requests"]`，用 `check-github-action --action request-review` 检查权限。只在 `permitted=true` 时按返回名单发送。先用本人身份通过 `stamp pr review-request` 邀请 `stamp_reviewers`，重新检查后再补 GitHub 的 `reviewers`。每次发送、超时或重启后都先回读。队首只有在 `pending` 时才可登记仅等待人工审阅，`approved` 停止邀请，状态不明时通知负责人。详见 `docs/FORK-QUEUE.md`。
 
 完整合入后，由同步负责人刷新、核对远端并登记 `merged`，确认已合入位置推进，再处理后序。新版实例会在协调者的 CLI 登记成功后尝试完成该 PR 的自动任务，项目协调任务保留。返回 `recorded=true` 且含 `task_completion_pending` 时，只需处理任务收尾，不重跑测试或合并；若由独立同步工作项登记，也交当前协调者在阅读原讨论后运行：
 
