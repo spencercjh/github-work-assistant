@@ -228,6 +228,7 @@ type ForkProgress struct {
 }
 
 type ForkObservation struct {
+	ReviewRequests    *ReviewRequests `json:"review_requests,omitempty"`
 	IntegrationTarget string
 	PrivateRepos      []string
 	MergeVerified     bool
@@ -559,8 +560,19 @@ func (r *Raft) forkNotice(ev Event, f ForkSpec) (eventNotice, error) {
 	if err := json.Unmarshal(ev.Payload, &p); err != nil {
 		return eventNotice{}, err
 	}
+	alert := ""
+	for _, change := range p.Changes {
+		if change.Object == "review-requests" {
+			switch obj(change.After)["state"] {
+			case "unknown":
+				alert = "审阅邀请状态不明，请负责人复查配置的通知渠道，确认前勿重发或登记等待。"
+			case "missing":
+				alert = "审阅邀请尚未齐全。请先核实独立审阅、CI 和发送权限，再按最新检查结果补缺。"
+			}
+		}
+	}
 	if p.Classification == "private" && !r.Config.PrivateNotificationDetails {
-		return eventNotice{"Fork 维护有更新 · 私有仓库", "维护进度或同步 PR 有变化；请从本机上下文读取详情。", "私有 fork 维护"}, nil
+		return eventNotice{"Fork 维护有更新 · 私有仓库", "维护进度或同步 PR 有变化；请从本机上下文读取详情。" + alert, "私有 fork 维护"}, nil
 	}
 	subject := noticeText(f.Target.Repo+" · "+f.Target.Branch, 160)
 	if p.Subject.Kind == "Fork" && p.Subject.Title != "" {
@@ -570,6 +582,9 @@ func (r *Raft) forkNotice(ev Event, f ForkSpec) (eventNotice, error) {
 		return eventNotice{"Fork 协作有更新 · " + subject, "工作项或其结果已更新。读取 work-context.collaboration 中的任务、报告引用和 current 标记；这是本地协作更新，不代表 GitHub 新变化或新的发布授权。", subject}, nil
 	}
 	lines := []string{"上游：" + noticeMarkdown(f.Upstream.Repo+" · "+f.Upstream.Branch), "目标：" + noticeMarkdown(subject)}
+	if alert != "" {
+		lines = append(lines, alert)
+	}
 	for _, c := range p.Changes {
 		if c.Object == "fork" && c.After != nil {
 			a := obj(c.After)

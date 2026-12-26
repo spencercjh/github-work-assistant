@@ -576,6 +576,18 @@ func forkTestSnapshot(w WorkContext, replacementFrom string) []byte {
 			!bytes.Equal(canonical(snapshot.Objects["pull"]), canonical(observation.Objects["pull"]))) {
 			return w.Snapshot
 		}
+		// Invitation changes on earlier PRs do not change this test tree.
+		// Retain negative reviews and all structural evidence below.
+		if !selected {
+			delete(observation.Objects["pull"], "requested_reviewers")
+			if observation.ReviewRequests != nil && batch.Progress.BatchID == queueHead(*w.Fork) {
+				if !bytes.Equal(canonical(snapshot.Objects["review-requests"]), canonical(observation.ReviewRequests.object())) {
+					return w.Snapshot
+				}
+				delete(snapshot.Objects, "review-requests")
+				observation.ReviewRequests = nil
+			}
+		}
 		for key, row := range observation.Objects {
 			kind, _, _ := strings.Cut(key, ":")
 			if selected {

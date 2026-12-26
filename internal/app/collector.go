@@ -220,6 +220,13 @@ func (g GH) collect(ctx context.Context, w Watch, mergeEvidence bool, queueCI *F
 		if str(obj(latest["head"])["sha"]) != str(pull["head"]) || str(obj(latest["base"])["sha"]) != str(pull["base_sha"]) || latest["merged"] != pull["merged"] || latest["state"] != pull["state"] {
 			return nil, errors.New("PR revisions changed during collection; retry required")
 		}
+		if mergeEvidence {
+			if list, ok := latest["requested_reviewers"].([]any); ok {
+				pull["requested_reviewers"] = names(list, "login")
+			} else {
+				pull["requested_reviewers"] = nil
+			}
+		}
 	}
 	return canonical(Snapshot{w.Key(), classification, objects}), nil
 }

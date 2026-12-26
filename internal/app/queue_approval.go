@@ -3,6 +3,7 @@ package app
 import (
 	"errors"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -10,9 +11,10 @@ import (
 // QueueApproval limits both review requests and squash merges to one
 // coordinator on the configured integration branch.
 type QueueApproval struct {
-	Branch      string   `json:"branch"`
-	Coordinator string   `json:"coordinator"`
-	Reviewers   []string `json:"reviewers"`
+	Branch         string            `json:"branch"`
+	Coordinator    string            `json:"coordinator"`
+	StampReviewers map[string]string `json:"stamp_reviewers,omitempty"`
+	Reviewers      []string          `json:"reviewers"`
 }
 
 var reviewerLogin = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,38}$`)
@@ -29,12 +31,20 @@ func (a QueueApproval) valid() bool {
 		}
 		seen[key] = true
 	}
+	handles := map[string]bool{}
+	for login, handle := range a.StampReviewers {
+		key := strings.ToLower(handle)
+		if !slices.Contains(a.Reviewers, login) || !agentHandleRE.MatchString(handle) || handles[key] {
+			return false
+		}
+		handles[key] = true
+	}
 	return true
 }
 
 // Only a current, non-dismissed decision on this commit counts. Comments,
 // requested reviewers and successful checks are not human decisions.
-func (a QueueApproval) approved(objects Objects, head string, generation int64) bool {
+func (a QueueApproval) decision(objects Objects, head string, generation int64) string {
 	approved := false
 	for _, user := range a.Reviewers {
 		var last time.Time
@@ -50,10 +60,13 @@ func (a QueueApproval) approved(objects Objects, head string, generation int64) 
 			}
 			id, ok := r["id"].(float64)
 			if !ok || id <= 0 || id >= 1<<53 || float64(int64(id)) != id {
-				return false
+				return "unknown"
 			}
 			when, err := time.Parse(time.RFC3339, str(r["submitted_at"]))
-			if err != nil || when.Unix() < generation {
+			if err != nil {
+				return "unknown"
+			}
+			if when.Unix() < generation {
 				continue
 			}
 			if when.After(last) || (when.Equal(last) && id > lastID) {
@@ -61,11 +74,14 @@ func (a QueueApproval) approved(objects Objects, head string, generation int64) 
 			}
 		}
 		if decision == "CHANGES_REQUESTED" {
-			return false
+			return "blocked"
 		}
 		approved = approved || decision == "APPROVED"
 	}
-	return approved
+	if approved {
+		return "approved"
+	}
+	return "undecided"
 }
 
 func (a QueueApproval) check(w WorkContext, f ForkSpec, in GitHubActionInput, objects Objects) error {
@@ -96,14 +112,17 @@ func (a QueueApproval) check(w WorkContext, f ForkSpec, in GitHubActionInput, ob
 	if !reviewed {
 		return errors.New("current independent approval required on the tested head and base")
 	}
-	approved := a.approved(objects, in.Head, p.GenerationAt)
+	decision := a.decision(objects, in.Head, p.GenerationAt)
 	if in.Action == "request-review" {
-		if approved {
+		if decision == "approved" {
 			return errors.New("already approved; do not request another review")
+		}
+		if decision != "undecided" {
+			return errors.New("resolve the current maintainer decision before inviting reviewers")
 		}
 		return nil
 	}
-	if !approved {
+	if decision != "approved" {
 		return errors.New("current maintainer approval required on the tested head")
 	}
 	return nil

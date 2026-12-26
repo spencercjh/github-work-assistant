@@ -135,7 +135,34 @@ B → A、C → B 只用于展示各批差异，不能实际合入这些分支�
 
 逐提交验证的适配队列可在仓库策略中配置 `queue_approval`。用 `branch` 指定唯一集成分支，`coordinator` 指定执行人，`reviewers` 列出可批准的 GitHub 用户名。同时在 `github_actions` 中配置 `merge`，需要邀请审阅时再加入 `request-review`。该策略禁止将合入授权用于普通 PR、非队首或其他目标分支。策略变更会更新指引版本，应先登记已发生的合入。
 
-两个动作都使用 `check-github-action`，`--ref` 为集成分支，`--head` 和 `--base` 为已验证的实际提交。先将队首登记为 `changes-ready`，取得当前独立复审结论和必要 CI 结果。缺少人工批准时可检查 `request-review`，只邀请返回的 `reviewers` 中尚未收到邀请的人员。已有一位指定维护者对当前提交有效批准且没有待处理的修改要求时，检查 `merge`。执行人仍须在写入前回读平台的有效批准、检查和分支状态，锁定两个提交执行 squash，合入后核对父提交和文件树。检查本身不会邀请人员或执行合入。
+两个动作都使用 `check-github-action`，`--ref` 为集成分支，`--head` 和 `--base` 为已验证的实际提交。先将队首登记为 `changes-ready`，取得当前独立复审结论和必要 CI 结果。缺少人工批准时，按下文核验邀请。已有一位指定维护者对当前提交有效批准且没有待处理的修改要求时，检查 `merge`。执行人仍须在写入前回读平台的有效批准、检查和分支状态，锁定两个提交执行 squash，合入后核对父提交和文件树。检查本身不会邀请人员或执行合入。
+
+### 核对各平台的审阅邀请
+
+默认只核对 GitHub。若仓库还需要 Stamp 站内邀请，在 `queue_approval` 中增加 `stamp_reviewers`。键必须与 `reviewers` 中的 GitHub 登录名一致，值是同一人在当前 Stamp 服务器上的唯一账号。下面的配置要求在 GitHub 邀请两人，并在 Stamp 邀请其中一人。
+
+```json
+{
+  "branch": "integration",
+  "coordinator": "@sync",
+  "reviewers": ["maintainer-a", "maintainer-b"],
+  "stamp_reviewers": {"maintainer-a": "@owner"}
+}
+```
+
+启用前，确认采集服务和执行检查的环境都能在 `PATH` 中找到可信的 `stamp`，并已登录同一服务器，有权读取目标 PR。助手仅运行 `stamp pr view <PR> -R <仓库> --json`。它核对仓库、PR、源和目标分支及完整提交，并检查本站人员身份、请求提交、时间、`pending` 和 `needsReReview=false`。GitHub 侧读取当前 PR 的 `requested_reviewers`，该名单本身不提供逐人邀审时的提交。两个平台都只能确认待审记录，无法确认客户端弹窗或用户已读。
+
+刷新上下文后查看 `snapshot.objects["review-requests"]`。助手将队首的核验结果和对应提交一起保存，即使正在准备后续批次也可查看。切回队首并绑定最新证据，再执行 `check-github-action --action request-review`。仅在 `permitted=true` 时执行返回的操作。
+
+| 状态 | 执行人应做的事 |
+| --- | --- |
+| `missing` | 分别查看 `missing_stamp` 和 `missing_github`。仅给本次检查返回的 `stamp_reviewers` 用本人身份执行 `stamp pr review-request <PR> -R <仓库> --reviewer @账号`。该操作可能同时邀请 GitHub 用户。重新检查后，仅为返回的 `reviewers` 补 GitHub 邀请。 |
+| `pending` | 所有要求的邀请均已确认，检查返回 `permitted=false`。仅等待人工审阅时可登记 `needs-decision --review-only`，登记会再次核验。 |
+| `approved` | 已有当前提交的有效人工批准。停止邀审，按合入流程另行检查。 |
+| `blocked` | 维护者要求修改，先处理反馈。 |
+| `unknown` | 无法可靠确认。通知负责人检查读取权限、身份映射和平台状态，暂不补发或登记等待。 |
+
+发送后、重启后或请求超时时，先刷新并核对实际记录。若查询失败、检查返回证据已变化或尚无队首核验结果，停止写入，刷新后重新检查。旧提交的 Stamp 邀请不能证明当前提交已邀请。`changes-ready` 只记录准备进度，不表示维护者已收到邀请。
 
 ## 仅更新队首来源表
 

@@ -264,7 +264,7 @@ func (s *Service) RecordWorkResult(ctx context.Context, in WorkResult) error {
 		return ErrWorkDenied
 	}
 	if w.Fork != nil {
-		if in.Outcome == "merged" || in.Outcome == "accounted" {
+		if in.Outcome == "merged" || in.Outcome == "accounted" || (in.ReviewOnly && w.Guide.QueueApproval != nil) {
 			if _, err := s.RefreshWorkContext(ctx, in.EventID); err != nil {
 				return err
 			}
