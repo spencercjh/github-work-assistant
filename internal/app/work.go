@@ -255,7 +255,7 @@ func (s *Service) RecordWorkResult(ctx context.Context, in WorkResult) error {
 	if in.Outcome == "changes-ready" && w.Guide.Mode != "local-edit" {
 		return ErrWorkDenied
 	}
-	if in.Outcome == "needs-decision" && s.Config.SharedTasksFor(w.Event.Key) {
+	if in.Outcome == "needs-decision" {
 		if err := s.verifyDecisionReport(ctx, w, in); err != nil {
 			return err
 		}

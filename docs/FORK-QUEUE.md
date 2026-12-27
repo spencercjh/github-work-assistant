@@ -68,7 +68,7 @@ B → A、C → B 只用于展示各批差异，不能实际合入这些分支�
 4. 通过对应 `check-github-action` 后推送并创建 PR，核对远端 head、目标和来源正文。
 5. 记录 `changes-ready`。前序均通过受控验证、公开为当前提交的 PR、没有已观察到的失败检查且只等审阅时，继续 `start-sync-batch`，直到达到上限或没有新来源。
 
-若剩余问题仅为人工审阅或合并选择，先按原流程向决策者提问，再用 `record-work-result --outcome needs-decision --review-only`。它保留决策报告，同时将该批记为等待审阅；证明、已发布 PR、目标和检查仍必须满足 `changes-ready` 条件。冲突、正确性问题、测试失败不能标为 `review-only`，使用普通 `needs-decision` 阻断依赖链。远端 CI 的必要检查和最终合入条件仍由仓库指引决定；未观察到失败不等于全部远端 CI 已通过。
+若剩余问题仅为人工审阅或合并选择，先按[决策流程](AGENT-WORKFLOW.md#需要用户决策时)发定向选择卡，再用 `record-work-result --outcome needs-decision --review-only`。它保留决策报告，同时将该批记为等待审阅；证明、已发布 PR、目标和检查仍必须满足 `changes-ready` 条件。冲突、正确性问题、测试失败不能标为 `review-only`，使用普通 `needs-decision` 阻断依赖链。远端 CI 的必要检查和最终合入条件仍由仓库指引决定；未观察到失败不等于全部远端 CI 已通过。
 
 队列沿用一个维护对象及其协调负责人。启用项目频道后，每个 PR 自动建立独立任务和讨论；评审者可认领该任务或关联自己的工作项，详见[项目协作](PROJECT-COLLABORATION.md)。`fork` 是当前选中批次，`fork.queue.batches` 保存全部活跃批次。需处理前序 PR 的评论或失败时，先选中它：
 

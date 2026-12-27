@@ -252,7 +252,7 @@ func workCommand(ctx context.Context, svc *app.Service, command string, args []s
 	after := f.String("after", "", "First batch baseline SHA; later batches resume the verified cursor")
 	count := f.Int("count", 1, "Number of oldest next upstream first-parent commits, 1..50")
 	repository := f.String("repo", "", "Existing local clone with the authorized GitHub origin")
-	report := f.String("report", "", "Actual Raft report UUID")
+	report := f.String("report", "", "Raft report UUID (open question:ask card UUID for needs-decision)")
 	reviewOnly := f.Bool("review-only", false, "Queued needs-decision waits only for human review; requires a tested published batch")
 	outcome := f.String("outcome", "", "investigated, changes-ready, needs-decision, waiting, merged or accounted")
 	ref := f.String("ref", "", "Exact write branch for fork maintenance")

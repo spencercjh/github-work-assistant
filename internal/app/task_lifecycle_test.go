@@ -137,7 +137,8 @@ func TestFinishWorkRequiresDeliveryAndHandlingOfEveryEvent(t *testing.T) {
 						t.Fatal(err)
 					}
 					in.GuideVersion = guide.Version
-					f.reportID, f.reportAuthor, f.reportKind, f.reportContent = fixtureReport, "worker", "agent", "@owner Which follow-up should continue?"
+					decisionCLI(t, "#github-work:"+fixtureTask[:8])
+					f.reportID, f.reportAuthor, f.reportKind = fixtureReport, "worker", "agent"
 				}
 				if _, err := s.LinkTask(t.Context(), in); err != nil {
 					t.Fatal(err)
