@@ -344,6 +344,15 @@ func (s *Service) registerWorkActions(m *http.ServeMux) {
 			fail(w, 400, "INVALID_INPUT")
 			return
 		}
+		// Only the issuing executor can view a card. Never consult the
+		// server process's ambient Raft CLI identity for an HTTP caller.
+		if in.Outcome == "needs-decision" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": map[string]string{
+				"code":    "DECISION_REQUIRES_EXECUTOR_CLI",
+				"message": "Run record-work-result --outcome needs-decision --report <card UUID> from the issuing executor's CLI.",
+			}})
+			return
+		}
 		if err := s.RecordWorkResult(r.Context(), in); err != nil {
 			workError(w, err)
 			return

@@ -86,6 +86,8 @@ func TestDecisionRejectsPlainMentionAndUnverifiedCards(t *testing.T) {
 		"closed":             {`"open":true`, `"open":false`},
 		"optional only":      {`"required":true`, `"required":false`},
 		"no choice":          {"single", "text"},
+		"same values":        {`"value":"remove"`, `"value":" keep "`},
+		"blank value":        {`"value":"keep"`, `"value":" "`},
 		"same labels":        {"Remove", "Keep"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -134,6 +136,22 @@ func TestDecisionCardOutsideSharedDelivery(t *testing.T) {
 	in := WorkResult{WorkInput: WorkInput{TaskID: fixtureTask}, ReportID: fixtureReport}
 	if err := s.verifyDecisionReport(t.Context(), w, in); err != nil {
 		t.Fatal(err)
+	}
+	w.Guide.TaskTarget = "dm:@owner~human"
+	if err := s.verifyDecisionReport(t.Context(), w, in); err != nil {
+		t.Fatal(err)
+	}
+	raw := os.Getenv("TEST_CARD")
+	w.Guide.TaskTarget = "dm:@owner"
+	t.Setenv("TEST_CARD", strings.Replace(raw, "dm:@owner:", "dm:@owner~human:", 1))
+	if err := s.verifyDecisionReport(t.Context(), w, in); err != nil {
+		t.Fatal(err)
+	}
+	for _, wrong := range []string{"dm:@owner~agent:" + fixtureTask[:8], "dm:@other:" + fixtureTask[:8], "dm:@owner:abcdef12"} {
+		t.Setenv("TEST_CARD", strings.Replace(raw, "dm:@owner:"+fixtureTask[:8], wrong, 1))
+		if err := s.verifyDecisionReport(t.Context(), w, in); err == nil {
+			t.Fatal("wrong DM accepted", wrong)
+		}
 	}
 	t.Setenv("TEST_CARD", "")
 	if err := s.verifyDecisionReport(t.Context(), w, in); err == nil {

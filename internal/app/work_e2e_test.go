@@ -262,6 +262,7 @@ func TestWorkActionsAndRevocation(t *testing.T) {
 	cfg.ClientID = "app"
 	cfg.AgentID = "agent"
 	cfg.ServerID = "server"
+	cfg.DecisionMaker = "@owner"
 	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(Identity{Subject: "agent", Type: "agent", ClientID: "app", ServerID: "server"})
 	}))
@@ -301,6 +302,27 @@ func TestWorkActionsAndRevocation(t *testing.T) {
 	if code := request("link-task", in, true); code != 200 {
 		t.Fatal("link action", code)
 	}
+	t.Run("HTTP cannot inspect cards using server credentials", func(t *testing.T) {
+		dir := t.TempDir()
+		marker := filepath.Join(dir, "invoked")
+		if err := os.WriteFile(filepath.Join(dir, "raft"), []byte("#!/bin/sh\n: > \"$MARKER\"\nexit 1\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("MARKER", marker)
+		t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		result := WorkResult{WorkInput: in, ReportID: fixtureReport, Outcome: "needs-decision", Summary: "Choose migration window."}
+		body, _ := json.Marshal(result)
+		req := httptest.NewRequest(http.MethodPost, "/api/actions/record-work-result", bytes.NewReader(body))
+		req.AddCookie(&http.Cookie{Name: "ghraft_session", Value: cookie})
+		out := httptest.NewRecorder()
+		svc.Handler().ServeHTTP(out, req)
+		if out.Code != http.StatusBadRequest || !strings.Contains(out.Body.String(), "DECISION_REQUIRES_EXECUTOR_CLI") {
+			t.Fatal(out.Code, out.Body.String())
+		}
+		if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("HTTP invoked the local CLI")
+		}
+	})
 	if err = os.WriteFile(filepath.Join(cfg.configDir, "repo.md"), []byte("Human changed the repository instructions."), 0600); err != nil {
 		t.Fatal(err)
 	}

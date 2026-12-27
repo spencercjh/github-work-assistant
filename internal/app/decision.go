@@ -51,6 +51,19 @@ func (s *Service) verifyDecisionReport(ctx context.Context, w WorkContext, in Wo
 	return verifyQuestionCard(raw, s.Config.ServerID, target, in.ReportID, maker)
 }
 
+// The CLI adds ~human only to disambiguate a handle. Never normalize
+// an agent DM, another recipient, a different thread or a channel.
+func decisionConversation(got, target, maker string) bool {
+	if !strings.HasPrefix(target, "dm:") {
+		return got == target
+	}
+	peer, thread, ok := strings.Cut(strings.TrimPrefix(target, "dm:"), ":")
+	if !ok || (peer != maker && peer != maker+"~human") {
+		return false
+	}
+	return got == "dm:"+maker+":"+thread || got == "dm:"+maker+"~human:"+thread
+}
+
 func verifyQuestionCard(raw []byte, server, target, id, maker string) error {
 	var card struct {
 		OK, Readable, Open                            bool
@@ -68,7 +81,7 @@ func verifyQuestionCard(raw []byte, server, target, id, maker string) error {
 			}
 		}
 	}
-	if json.Unmarshal(raw, &card) != nil || !card.OK || !card.Readable || card.MessageID != id || card.Metadata.SourceServerID != server || card.Conversation != target {
+	if json.Unmarshal(raw, &card) != nil || !card.OK || !card.Readable || card.MessageID != id || card.Metadata.SourceServerID != server || !decisionConversation(card.Conversation, target, maker) {
 		return errors.New("Raft did not confirm the decision card in the original discussion")
 	}
 	action := card.Metadata.Action
@@ -82,11 +95,13 @@ func verifyQuestionCard(raw []byte, server, target, id, maker string) error {
 		if (q.Kind != "single" && q.Kind != "multiple") || (q.Required != nil && !*q.Required) || strings.TrimSpace(q.Text) == "" {
 			continue
 		}
-		labels := map[string]bool{}
+		labels, values := map[string]bool{}, map[string]bool{}
 		for _, opt := range q.Options {
-			if label := strings.TrimSpace(opt.Label); label != "" && opt.Value != "" {
-				labels[label] = true
+			label, value := strings.TrimSpace(opt.Label), strings.TrimSpace(opt.Value)
+			if label == "" || value == "" || labels[label] || values[value] {
+				return errors.New("decision options must have distinct non-empty labels and values")
 			}
+			labels[label], values[value] = true, true
 		}
 		if len(labels) >= 2 {
 			return nil
