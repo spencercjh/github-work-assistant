@@ -33,6 +33,7 @@ func TestQueuedBranchReplacementPreservesPredecessorProof(t *testing.T) {
 	s.Store = &expiredTestEvidenceStore{Persistence: store, store: store, afterInvalidation: func() {
 		remote.extra["check:old-e2e"] = map[string]any{"status": "completed", "conclusion": "success"}
 		remote.extra["check:old-required"] = map[string]any{"status": "completed", "conclusion": "success"}
+		remote.extra["timeline:17"] = map[string]any{"id": 17, "node_id": "node", "event": "deployed", "created_at": "2026-01-01T00:00:00Z", "actor": "bot", "commit_id": nil}
 	}}
 	proof, err := s.TestWorkspace(t.Context(), in)
 	if err != nil || !proof.Passed {
