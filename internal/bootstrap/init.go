@@ -56,7 +56,7 @@ func Init(args []string, out io.Writer) error {
 	recipient := f.String("recipient", "", "Existing execution agent handle, for example @reviewer")
 	taskChannel := f.String("task-channel", "", "Shared task channel whose agents compete to claim work, for example #github-work")
 	notify := f.String("notify", "", "Optional human handle to receive useful findings")
-	decisionMaker := f.String("decision-maker", "", "Human to mention for decisions in the original discussion, for example @owner; does not enable DMs")
+	decisionMaker := f.String("decision-maker", "", "Human to receive question cards in the original discussion, for example @owner; does not enable DMs")
 	api := f.String("raft-api", "https://api.raft.build", "Raft API HTTPS origin")
 	backend := f.String("database", "sqlite", "Persistence backend: sqlite, mysql, seekdb, tidb, postgres")
 	dsnFile := f.String("dsn-file", "", "Private connection file for an existing server database; never passed in argv")
@@ -437,11 +437,11 @@ fork 同步的 guide.resolve_review_threads 默认为 false。仅当该开关为
 
 本实例的决策人是 %s，以最新 work-context.guide.decision_maker 为准。这是 Raft 稳定名称，不能替换成 GitHub 登录名，也不能从 GitHub 评论中选择收件人。未配置时请部署者补充 config.json 的 decision_maker；不要自行猜测。
 
-遇到权限范围外的动作、业务取舍或需要用户提供的信息时，在原任务讨论区发送决策请求。消息必须以决策人的裸提及开头，后接一个空格，例如「@owner 需要你决定……」；实际发送时换成配置中的名称，不加引号、代码标记或反斜杠。说明卡在哪里、需要决定什么、可选方案及建议；信息不足时明确需要哪项信息。不额外私聊，不把问题藏在普通进度或结尾的建议里。已授权的工作直接推进，不重复申请授权。
+确实需要人决定时，在原任务讨论用 raft action prepare 向决策人定向发送 question:ask 选择卡。用一句话问清问题，给出至少两个简短选项，在卡上注明建议和影响。不要再用长消息提及用户，不额外私聊。已授权的工作直接推进。
 
-先读取讨论和已有报告，确认问题仍未解决。发送后检查 raft message send 的结果；草稿、失败或提及未送达不能当作用户已收到。结果不确定时先查原话题，不盲目重发。收到明确发送成功且无未送达提示后，再用该消息的真实 UUID 作为 --report，记录 needs-decision。共享模式会核对消息位于原讨论、由当前执行者发送，并以配置的提及开头；这项检查不证明用户已读，也不能代替发送者检查提及投递结果。
+同一个未决问题只提醒一次。先读原讨论，已有待答卡就复用。执行者用 raft action view <卡片消息UUID> --json 核对收件人和状态，用卡片的完整消息 UUID 作为 --report 记录 needs-decision。普通文字、发卡失败或无法核实都不能登记。结果不明时先查原卡，不盲目重发。用户已答复就按答复继续，若通过消息答复则撤回未答卡。
 
-仅等待 CI、自动检查或外部反馈时记录 waiting，不要求用户决策。普通进展和无需决策的完成结果不提及用户。同一个未决问题只提醒一次；后续事件仍受它阻塞时引用已有请求并记录 needs-decision，不另发一条相同提及。用户回答后，按新的决定继续工作并记录新的处理结果；不得把旧请求复用于另一个问题。
+仅等待 CI 或外部反馈时记录 waiting。选择卡不能代替代码审阅或合入批准。详见 docs/AGENT-WORKFLOW.md。
 
 ## 持续维护有定制改动的 fork
 

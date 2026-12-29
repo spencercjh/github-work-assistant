@@ -240,7 +240,7 @@ func TestProjectStatusDeliveryIsScopedDurableAndPrivate(t *testing.T) {
 func TestProjectRepeatedDecisionDoesNotReplaceNewRequest(t *testing.T) {
 	s, _, _, _, _ := lifecycleProject(t)
 	in, w := queueInput(t, s)
-	// Decision-mention validation has separate public-entry regressions. Here
+	// Decision-card validation has separate public-entry regressions. Here
 	// exercise the persisted status after that check, including report reuse.
 	result := WorkResult{WorkInput: in, ReportID: projectReport, Outcome: "needs-decision", Summary: "Decide missing check coverage before continuing."}
 	if err := s.recordForkResult(t.Context(), w, result); err != nil {

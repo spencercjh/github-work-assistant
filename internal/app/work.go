@@ -255,7 +255,7 @@ func (s *Service) RecordWorkResult(ctx context.Context, in WorkResult) error {
 	if in.Outcome == "changes-ready" && w.Guide.Mode != "local-edit" {
 		return ErrWorkDenied
 	}
-	if in.Outcome == "needs-decision" && s.Config.SharedTasksFor(w.Event.Key) {
+	if in.Outcome == "needs-decision" {
 		if err := s.verifyDecisionReport(ctx, w, in); err != nil {
 			return err
 		}
@@ -342,6 +342,15 @@ func (s *Service) registerWorkActions(m *http.ServeMux) {
 		var in WorkResult
 		if decode(r, &in) != nil {
 			fail(w, 400, "INVALID_INPUT")
+			return
+		}
+		// Only the issuing executor can view a card. Never consult the
+		// server process's ambient Raft CLI identity for an HTTP caller.
+		if in.Outcome == "needs-decision" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": map[string]string{
+				"code":    "DECISION_REQUIRES_EXECUTOR_CLI",
+				"message": "Run record-work-result --outcome needs-decision --report <card UUID> from the issuing executor's CLI.",
+			}})
 			return
 		}
 		if err := s.RecordWorkResult(r.Context(), in); err != nil {

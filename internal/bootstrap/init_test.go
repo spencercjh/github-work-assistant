@@ -143,7 +143,7 @@ func TestSharedChannelSetupAndClaimInstructions(t *testing.T) {
 	}
 }
 
-func TestDecisionMentionSetupDoesNotEnableDMs(t *testing.T) {
+func TestDecisionCardSetupDoesNotEnableDMs(t *testing.T) {
 	o := fixtureOptions(t)
 	o.Recipient, o.TaskChannel, o.Notify = "", "#github-work", ""
 	if err := Write(o); err != nil {
@@ -161,7 +161,7 @@ func TestDecisionMentionSetupDoesNotEnableDMs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, phrase := range []string{"本实例的决策人是 @owner", "裸提及开头", "不额外私聊", "同一个未决问题只提醒一次", "waiting", "needs-decision", "提及未送达"} {
+	for _, phrase := range []string{"本实例的决策人是 @owner", "question:ask", "raft action prepare", "不额外私聊", "同一个未决问题只提醒一次", "waiting", "needs-decision", "raft action view", "普通文字"} {
 		if !strings.Contains(string(guide), phrase) {
 			t.Fatal("missing decision instruction", phrase)
 		}

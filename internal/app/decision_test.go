@@ -3,12 +3,33 @@ package app
 import (
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
 
+// The CLI fixture only supports a read of the exact card. A test must
+// never invoke a developer's live Raft CLI or send a question.
+func decisionCLI(t *testing.T, target string) {
+	t.Helper()
+	dir := t.TempDir()
+	script := `#!/bin/sh
+[ "$#" = 4 ] && [ "$1 $2 $3 $4" = "action view ` + fixtureReport + ` --json" ] || exit 1
+[ -n "$TEST_CARD" ] || exit 1
+printf '%s' "$TEST_CARD"
+`
+	if err := os.WriteFile(filepath.Join(dir, "raft"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TEST_CARD", `{"ok":true,"messageId":"`+fixtureReport+`","readable":true,"state":"open","open":true,"type":"question:ask","conversation":"`+target+`","waitsOn":"@owner",
+ "metadata":{"kind":"action-card","sourceServerId":"server-id","state":"prepared","action":{"type":"question:ask","addressee":{"kind":"user","handle":"owner"},"questions":[{"kind":"single","required":true,"text":"Preserve the old API?","options":[{"value":"keep","label":"Keep"},{"value":"remove","label":"Remove"}]}]}}}`)
+}
+
 func decisionFixture(t *testing.T) (*Service, *taskAPI, WorkResult) {
 	t.Helper()
+	decisionCLI(t, "#github-work:"+fixtureTask[:8])
 	f := &taskAPI{owner: "worker", status: "in_progress", reportID: fixtureReport, reportAuthor: "worker", reportKind: "agent", reportContent: "@owner Should we preserve the old API? I recommend preserving it until clients migrate."}
 	s, ev := sharedFixture(t, f)
 	s.Config.DecisionMaker, s.Raft.Config.DecisionMaker = "@owner", "@owner"
@@ -20,19 +41,11 @@ func decisionFixture(t *testing.T) (*Service, *taskAPI, WorkResult) {
 	return s, f, WorkResult{WorkInput: in, ReportID: fixtureReport, Outcome: "needs-decision", Summary: "Choose whether to preserve the old API; recommend preserving it during migration."}
 }
 
-func TestDecisionRequiresPublishedMentionInOriginalDiscussion(t *testing.T) {
+func TestDecisionRequiresPublishedCardInOriginalDiscussion(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		edit func(*taskAPI)
 	}{
-		{"missing mention", func(f *taskAPI) { f.reportContent = "Please decide whether to preserve the old API." }},
-		{"quoted mention", func(f *taskAPI) { f.reportContent = "> @owner Please decide." }},
-		{"inline code", func(f *taskAPI) { f.reportContent = "`@owner` Please decide." }},
-		{"fenced code", func(f *taskAPI) { f.reportContent = "```\n@owner Please decide.\n```" }},
-		{"escaped mention", func(f *taskAPI) { f.reportContent = "\\@owner Please decide." }},
-		{"wrong human", func(f *taskAPI) { f.reportContent = "@someone Please decide." }},
-		{"shared handle prefix", func(f *taskAPI) { f.reportContent = "@owner-other Please decide." }},
-		{"no question", func(f *taskAPI) { f.reportContent = "@owner" }},
 		{"wrong executor", func(f *taskAPI) { f.reportAuthor = "someone" }},
 		{"human author", func(f *taskAPI) { f.reportKind = "user" }},
 		{"different discussion", func(f *taskAPI) { f.historyTarget = "#github-work:00000000" }},
@@ -51,6 +64,98 @@ func TestDecisionRequiresPublishedMentionInOriginalDiscussion(t *testing.T) {
 				t.Fatal("failed request was recorded as handled", err)
 			}
 		})
+	}
+}
+
+func TestDecisionRejectsPlainMentionAndUnverifiedCards(t *testing.T) {
+	s, _, in := decisionFixture(t)
+	raw := os.Getenv("TEST_CARD")
+	for name, pair := range map[string][2]string{
+		"plain mention only": {raw, ""},
+		"invalid response":   {raw, "{"},
+		"wrong message":      {fixtureReport, fixtureTask},
+		"wrong server":       {"server-id", "other-server"},
+		"wrong discussion":   {"#github-work:" + fixtureTask[:8], "#github-work:#17"},
+		"unreadable":         {`"readable":true`, `"readable":false`},
+		"not a question":     {"question:ask", "request:prepare"},
+		"anyone":             {`"kind":"user"`, `"kind":"anyone"`},
+		"wrong addressee":    {`"handle":"owner"`, `"handle":"owner-other"`},
+		"wrong recipient":    {"@owner", "@other"},
+		"answered":           {"prepared", "executed"},
+		"withdrawn":          {`"state":"open"`, `"state":"withdrawn"`},
+		"closed":             {`"open":true`, `"open":false`},
+		"optional only":      {`"required":true`, `"required":false`},
+		"no choice":          {"single", "text"},
+		"same values":        {`"value":"remove"`, `"value":" keep "`},
+		"blank value":        {`"value":"keep"`, `"value":" "`},
+		"same labels":        {"Remove", "Keep"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed := strings.ReplaceAll(raw, pair[0], pair[1])
+			if changed == raw {
+				t.Fatal("fixture did not change")
+			}
+			t.Setenv("TEST_CARD", changed)
+			if err := s.RecordWorkResult(t.Context(), in); err == nil {
+				t.Fatal("invalid decision accepted")
+			}
+			w, err := s.WorkContext(t.Context(), in.EventID)
+			if err != nil || len(w.History) != 0 {
+				t.Fatal("rejected card marked work handled", err)
+			}
+		})
+	}
+}
+
+func TestDecisionCardInTaskConversation(t *testing.T) {
+	decisionCLI(t, "#github-work:#17")
+	t.Setenv("TEST_CARD", strings.Replace(os.Getenv("TEST_CARD"), "single", "multiple", 1))
+	f := &taskAPI{owner: "worker", status: "in_progress", anchored: true, reportID: fixtureReport, reportAuthor: "worker", reportKind: "agent"}
+	s, ev := sharedFixture(t, f)
+	s.Config.DecisionMaker, s.Raft.Config.DecisionMaker = "@owner", "@owner"
+	deliverEvent(t, s, ev)
+	in := lifecycleInput(t, s, ev.ID)
+	if _, err := s.LinkTask(t.Context(), in); err != nil {
+		t.Fatal(err)
+	}
+	report := WorkResult{WorkInput: in, ReportID: fixtureReport, Outcome: "needs-decision", Summary: "Select supported clients."}
+	if err := s.RecordWorkResult(t.Context(), report); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TEST_CARD", strings.Replace(os.Getenv("TEST_CARD"), "prepared", "executed", 1))
+	if err := s.RecordWorkResult(t.Context(), report); err == nil {
+		t.Fatal("answered card still reusable")
+	}
+}
+
+func TestDecisionCardOutsideSharedDelivery(t *testing.T) {
+	s := Service{Config: Config{ServerID: "server-id"}}
+	var w WorkContext
+	w.Guide.TaskTarget, w.Guide.DecisionMaker = "dm:@owner", "@owner"
+	decisionCLI(t, "dm:@owner:"+fixtureTask[:8])
+	in := WorkResult{WorkInput: WorkInput{TaskID: fixtureTask}, ReportID: fixtureReport}
+	if err := s.verifyDecisionReport(t.Context(), w, in); err != nil {
+		t.Fatal(err)
+	}
+	w.Guide.TaskTarget = "dm:@owner~human"
+	if err := s.verifyDecisionReport(t.Context(), w, in); err != nil {
+		t.Fatal(err)
+	}
+	raw := os.Getenv("TEST_CARD")
+	w.Guide.TaskTarget = "dm:@owner"
+	t.Setenv("TEST_CARD", strings.Replace(raw, "dm:@owner:", "dm:@owner~human:", 1))
+	if err := s.verifyDecisionReport(t.Context(), w, in); err != nil {
+		t.Fatal(err)
+	}
+	for _, wrong := range []string{"dm:@owner~agent:" + fixtureTask[:8], "dm:@other:" + fixtureTask[:8], "dm:@owner:abcdef12"} {
+		t.Setenv("TEST_CARD", strings.Replace(raw, "dm:@owner:"+fixtureTask[:8], wrong, 1))
+		if err := s.verifyDecisionReport(t.Context(), w, in); err == nil {
+			t.Fatal("wrong DM accepted", wrong)
+		}
+	}
+	t.Setenv("TEST_CARD", "")
+	if err := s.verifyDecisionReport(t.Context(), w, in); err == nil {
+		t.Fatal("missing card accepted")
 	}
 }
 
@@ -87,7 +192,7 @@ func TestDecisionReportReuseDoesNotSendOrMentionAgain(t *testing.T) {
 	if f.updateWrites != writes || f.creates != 1 || f.historyReads != 3 {
 		t.Fatal("recording a decision sent another message or omitted verification")
 	}
-	if strings.Contains(f.first, "@owner") || !strings.Contains(f.first, "guide.decision_maker") {
+	if strings.Contains(f.first, "@owner") || !strings.Contains(f.first, "guide.decision_maker") || !strings.Contains(f.first, "question:ask") {
 		t.Fatal("routine task did not give decision instructions or mentioned the human")
 	}
 	for _, raw := range f.updates {

@@ -195,8 +195,11 @@ print(json.dumps(data))
 import os,sys
 from pathlib import Path
 root=Path(__file__).resolve().parents[1]
-assert os.environ.get('RAFT_EXECUTOR_FIXTURE') == 'successor'
 a=sys.argv[1:]
+if a == ['action','view','33333333-3333-4333-8333-333333333333','--json']:
+    print((root/'card.json').read_text())
+    sys.exit(0)
+assert os.environ.get('RAFT_EXECUTOR_FIXTURE') == 'successor'
 assert a[:7] == ['task','update','--target','#github-work','--number','17','--status']
 assert len(a)==8 and a[7] in ('done','in_review','in_progress')
 if (root/'unread-hold').exists(): sys.exit('Read the pending human message before retrying')
@@ -287,6 +290,16 @@ print('Task status updated')
                 (root / "decision-report").write_text("`@owner` Choose the migration policy.")
                 run(decision_args, fail=True)
                 (root / "decision-report").write_text("@owner Should we keep the old API? I recommend keeping it during migration.")
+                run(decision_args, fail=True)  # Even a correctly addressed text message is insufficient.
+                (root / "card.json").write_text(json.dumps({
+                    "ok": True, "messageId": "33333333-3333-4333-8333-333333333333",
+                    "readable": True, "open": True, "state": "open", "type": "question:ask",
+                    "conversation": "#github-work:11111111", "waitsOn": "@owner",
+                    "metadata": {"kind": "action-card", "sourceServerId": "fixture-server", "state": "prepared",
+                                 "action": {"type": "question:ask", "addressee": {"kind": "user", "handle": "owner"},
+                                            "questions": [{"kind": "single", "required": True, "text": "Keep the old API?",
+                                                           "options": [{"value": "keep", "label": "Keep"},
+                                                                       {"value": "remove", "label": "Remove"}]}]}}}))
                 run(decision_args)
                 run(decision_args)  # Reusing the same request never sends another mention.
                 assert len(received) == 1

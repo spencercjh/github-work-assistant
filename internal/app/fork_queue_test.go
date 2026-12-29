@@ -670,8 +670,8 @@ func TestForkQueueDecisionWaitIsExplicitAndTested(t *testing.T) {
 	appendQueue(t, s, after)
 	publishQueue(t, s, q)
 	in, w := queueInput(t, s)
-	// Exercise result state after the public entry's existing decision-message
-	// check; that check is retained and tested by decision_mention_test.go.
+	// Exercise result state after the public entry's decision-card
+	// check; that check is retained and tested by decision_test.go.
 	result := WorkResult{WorkInput: in, ReportID: fixtureReport, Outcome: "needs-decision", ReviewOnly: true, Summary: "Only human merge choice remains."}
 	if err := s.recordForkResult(t.Context(), w, result); err != nil {
 		t.Fatal(err)
