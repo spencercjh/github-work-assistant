@@ -3,6 +3,7 @@ package app
 import (
 	"errors"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -10,9 +11,10 @@ import (
 // QueueApproval limits both review requests and squash merges to one
 // coordinator on the configured integration branch.
 type QueueApproval struct {
-	Branch      string   `json:"branch"`
-	Coordinator string   `json:"coordinator"`
-	Reviewers   []string `json:"reviewers"`
+	Branch         string            `json:"branch"`
+	Coordinator    string            `json:"coordinator"`
+	StampReviewers map[string]string `json:"stamp_reviewers,omitempty"`
+	Reviewers      []string          `json:"reviewers"`
 }
 
 var reviewerLogin = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,38}$`)
@@ -28,6 +30,14 @@ func (a QueueApproval) valid() bool {
 			return false
 		}
 		seen[key] = true
+	}
+	handles := map[string]bool{}
+	for login, handle := range a.StampReviewers {
+		key := strings.ToLower(handle)
+		if !slices.Contains(a.Reviewers, login) || !agentHandleRE.MatchString(handle) || handles[key] {
+			return false
+		}
+		handles[key] = true
 	}
 	return true
 }

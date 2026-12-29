@@ -51,6 +51,8 @@ func (s *Service) RequestWork(ctx context.Context, eventID, requestID, reason st
 }
 
 type GitHubActionCheck struct {
+	ReviewRequestState string   `json:"review_request_state,omitempty"`
+	StampReviewers     []string `json:"stamp_reviewers,omitempty"`
 	ExpectedBodyHash   string   `json:"expected_body_sha256,omitempty"`
 	Reviewers          []string `json:"reviewers,omitempty"`
 	ExpectedRemoteHead string   `json:"expected_remote_head,omitempty"`

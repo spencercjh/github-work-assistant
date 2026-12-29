@@ -121,11 +121,13 @@ func TestQueueTestProjectionKeepsOwnFeedbackAndSourceContext(t *testing.T) {
 	}
 	delete(selected.Queue.Batches[0].Observation.Objects, "comment:concurrent")
 	sibling.Observation.Objects["pull"]["mergeable_state"] = "clean"
+	sibling.Observation.Objects["pull"]["requested_reviewers"] = []string{"first"}
+	sibling.Observation.ReviewRequests = &ReviewRequests{State: "pending"}
 	selected.Queue.Batches[0] = sibling
 	queueSnapshot(selected, objects)
 	w.Snapshot = canonical(Snapshot{Objects: objects})
 	if !forkTestEvidenceMatches(projection, forkTestSnapshot(w, "")) {
-		t.Fatal("successful dependency CI invalidated the test tree")
+		t.Fatal("dependency CI or invitations invalidated the test tree")
 	}
 	objects["comment:own"]["body"] = "Unread current PR feedback"
 	w.Snapshot = canonical(Snapshot{Objects: objects})

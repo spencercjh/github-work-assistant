@@ -174,7 +174,11 @@ func (s *Service) checkForkAction(ctx context.Context, w WorkContext, in GitHubA
 		}
 	}
 	if in.Action == "request-review" {
-		return GitHubActionCheck{GitHubActionInput: in, Repository: f.Target.Repo, Number: p.PR, Branch: p.Branch, TargetBranch: targetBranch, Permitted: true, Reviewers: w.Guide.QueueApproval.Reviewers, Verification: "Only request the listed human reviewers on this exact PR. Skip existing requests and approvals. No merge permission."}, nil
+		requests, err := s.currentRequests(ctx, w, f)
+		if err != nil {
+			return result, err
+		}
+		return requests.action(in, p), nil
 	}
 	mergeMethod := "a merge commit"
 	if p.SyncMode == adaptedBatches {
@@ -222,10 +226,20 @@ func (s *Service) recordForkResult(ctx context.Context, w WorkContext, in WorkRe
 		}
 	}
 	effectiveOutcome := in.Outcome
+	f, _ := s.Config.Fork(w.Event.Key)
 	if in.ReviewOnly {
+		if requiresReviewRequests(w) {
+			check := GitHubActionInput{WorkInput: in.WorkInput, Action: "request-review", Ref: f.Target.Branch, Head: p.ValidatedHead, Base: p.ValidatedBase}
+			decision, err := s.checkForkAction(ctx, w, check)
+			if err != nil {
+				return err
+			}
+			if decision.ReviewRequestState != "pending" {
+				return errors.New("confirm all configured review invitations before recording review_only")
+			}
+		}
 		effectiveOutcome = "changes-ready"
 	}
-	f, _ := s.Config.Fork(w.Event.Key)
 	switch effectiveOutcome {
 	case "accounted":
 		if f.Validation == nil || p.PR != 0 || snapshot.Objects["pull"] != nil || str(forkFacts(w)["remote_head"]) != "" ||

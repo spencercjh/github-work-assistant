@@ -240,6 +240,11 @@ func queueSnapshot(p ForkProgress, objects Objects) {
 	if p.Queue == nil {
 		return
 	}
+	if i := queueIndex(p, queueHead(p)); i >= 0 {
+		if r := p.Queue.Batches[i].Observation.ReviewRequests; r != nil {
+			objects["review-requests"] = r.object()
+		}
+	}
 	objects["fork-queue"] = map[string]any{"selected_batch": p.BatchID, "head_batch": queueHead(p), "prepared_through": p.Queue.PreparedThrough, "merged_through": p.Queue.MergedThrough, "unfinished": queueUnfinished(p)}
 	for _, b := range p.Queue.Batches {
 		x := b.Progress
@@ -368,6 +373,20 @@ func (s *Service) collectForkQueue(ctx context.Context, f ForkSpec, expected For
 			}
 		}
 		b.Progress, b.Observation = unqueuedProgress(p), o
+	}
+	if i := queueIndex(next, queueHead(next)); i >= 0 && next.Queue.Batches[i].Progress.Phase == "awaiting-review" {
+		b := &next.Queue.Batches[i]
+		guide, err := (WorkDefinition{Key: f.Key(), Fork: &f}).Guide(s.Config)
+		if err != nil {
+			return err
+		}
+		a := guide.QueueApproval
+		p, o := b.Progress, &b.Observation
+		if a != nil && a.Branch == f.Target.Branch && p.TargetBranch == a.Branch && p.ParentBatch == "" &&
+			slices.Contains(guide.GitHubActions, "request-review") && queueReviewReady(*b, guide.Version) &&
+			o.Objects["pull"]["base_sha"] == p.ValidatedBase && o.Objects["pull"]["draft"] == false {
+			o.ReviewRequests = a.observeRequests(ctx, f.Target.Repo, p, o.Objects)
+		}
 	}
 	if integration == "" {
 		// An entirely completed queue still discovers upstream/main changes and
