@@ -180,3 +180,63 @@ func TestReplacementTestProjectionKeepsStructuralEvidence(t *testing.T) {
 		t.Fatal("a new target was hidden")
 	}
 }
+
+func TestReplacementDeploymentAdditions(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	spec := ForkSpec{ID: "fixture", Queue: &ForkQueueConfig{MaxOpenPRs: 3}}
+	p := ForkProgress{BatchID: "selected", PR: 3, SyncMode: adaptedBatches, Queue: &ForkQueueState{}}
+	o := ForkObservation{SyncHead: head, Objects: Objects{
+		"pull": {"head": head, "state": "open", "merged": false},
+	}}
+	snapshot := func() WorkContext {
+		p.Queue.Batches = []ForkQueuedBatch{{Progress: unqueuedProgress(p), Observation: o}}
+		return WorkContext{Fork: &p, Snapshot: forkSnapshot(spec, p, o)}
+	}
+	before := forkTestSnapshot(snapshot(), head)
+	match := func(w WorkContext, from string) bool {
+		return forkTestEvidenceMatches(before, forkTestSnapshotSince(w, from, before))
+	}
+	row := map[string]any{"id": 17, "node_id": "node", "event": "deployed", "created_at": "2026-01-01T00:00:00Z", "actor": "bot", "commit_id": nil}
+	const key = "timeline:17"
+	o.Objects[key] = row
+	w := snapshot()
+	full := string(canonical(w))
+	if !match(w, head) || string(canonical(w)) != full || string(before) == string(w.Snapshot) {
+		t.Fatal("new deployment should only be excluded from the in-flight comparison")
+	}
+	if match(w, "") || match(w, strings.Repeat("b", 40)) {
+		t.Fatal("projection escaped a replacement of the observed head")
+	}
+	for k, v := range map[string]any{"body": "feedback", "state": "CHANGES_REQUESTED", "status": "failure", "unknown": true, "commit_id": head, "event": "reviewed", "id": 18} {
+		previous, found := row[k]
+		row[k] = v
+		if match(snapshot(), head) {
+			t.Errorf("ignored deployment with changed %s", k)
+		}
+		if found {
+			row[k] = previous
+		} else {
+			delete(row, k)
+		}
+	}
+	mixed := snapshot()
+	row["actor"] = "other"
+	if match(mixed, head) {
+		t.Fatal("projected a different observation over the snapshot")
+	}
+	row["actor"] = "bot"
+	o.Objects["review:late"] = map[string]any{"state": "CHANGES_REQUESTED"}
+	if match(snapshot(), head) {
+		t.Fatal("deployment hid a change request")
+	}
+	delete(o.Objects, "review:late")
+	before = forkTestSnapshot(snapshot(), head)
+	row["actor"] = "another"
+	if match(snapshot(), head) {
+		t.Fatal("edited deployment was ignored")
+	}
+	delete(o.Objects, key)
+	if match(snapshot(), head) {
+		t.Fatal("deleted deployment was ignored")
+	}
+}

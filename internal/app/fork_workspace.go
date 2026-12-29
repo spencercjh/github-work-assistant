@@ -450,7 +450,7 @@ func (s *Service) TestWorkspace(ctx context.Context, in WorkInput) (result Works
 	if err = s.checkWorkAuthority(ctx, &w, in, "test"); err != nil {
 		return result, err
 	}
-	if !forkTestEvidenceMatches(testedSnapshot, forkTestSnapshot(w, replacementFrom)) {
+	if !forkTestEvidenceMatches(testedSnapshot, forkTestSnapshotSince(w, replacementFrom, testedSnapshot)) {
 		return result, ErrStaleWork
 	}
 	if err = requireForkWork(w, in); err != nil {
@@ -544,10 +544,17 @@ func (s *Service) testForkCandidate(ctx context.Context, candidate Workspace, co
 // activity and successful checks on the old published head do not change a
 // replacement's test tree. The refreshed snapshot still gates subsequent writes.
 func forkTestSnapshot(w WorkContext, replacementFrom string) []byte {
+	return forkTestSnapshotSince(w, replacementFrom, nil)
+}
+
+func forkTestSnapshotSince(w WorkContext, replacementFrom string, tested []byte) []byte {
 	if w.Fork == nil || w.Fork.Queue == nil {
 		return w.Snapshot
 	}
-	var snapshot Snapshot
+	var snapshot, before Snapshot
+	if tested != nil && json.Unmarshal(tested, &before) != nil {
+		return w.Snapshot
+	}
 	if json.Unmarshal(w.Snapshot, &snapshot) != nil {
 		return w.Snapshot
 	}
@@ -591,7 +598,11 @@ func forkTestSnapshot(w WorkContext, replacementFrom string) []byte {
 		for key, row := range observation.Objects {
 			kind, _, _ := strings.Cut(key, ":")
 			if selected {
-				if kind == "check" && replacementCheckPendingOrPassing(row) {
+				// Only a new, metadata-only deployment on the old PR head
+				// is immaterial. Existing events must survive unchanged.
+				_, existed := before.Objects[key]
+				addedDeployment := kind == "timeline" && before.Objects != nil && !existed && deploymentNotice(key, row)
+				if addedDeployment || (kind == "check" && replacementCheckPendingOrPassing(row)) {
 					if !bytes.Equal(canonical(snapshot.Objects[key]), canonical(row)) {
 						return w.Snapshot
 					}
@@ -622,6 +633,20 @@ func forkTestSnapshot(w WorkContext, replacementFrom string) []byte {
 		entry["evidence"] = queueObservationEvidence(batch.Progress, observation)
 	}
 	return canonical(snapshot)
+}
+
+// Match the normalized GitHub event conservatively. Any additional
+// feedback, status, commit reference or unknown field remains evidence.
+func deploymentNotice(key string, row map[string]any) bool {
+	id, ok := row["id"].(float64)
+	_, hasCommit := row["commit_id"]
+	if len(row) != 6 || !hasCommit || !ok || id <= 0 || id > 1<<53-1 || id != float64(int64(id)) ||
+		key != fmt.Sprintf("timeline:%d", int64(id)) ||
+		row["event"] != "deployed" || row["commit_id"] != nil || str(row["node_id"]) == "" || str(row["actor"]) == "" {
+		return false
+	}
+	_, err := time.Parse(time.RFC3339, str(row["created_at"]))
+	return err == nil
 }
 
 func replacementCheckPendingOrPassing(row map[string]any) bool {
