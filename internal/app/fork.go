@@ -403,6 +403,10 @@ func (s *Service) collectForkNow(ctx context.Context, spec ForkSpec) error {
 // PlanFork pins one upstream revision per round. New upstream commits only
 // update the coalesced target; they cannot invalidate work already in progress.
 func planFork(spec ForkSpec, p ForkProgress, o ForkObservation, now int64) ForkProgress {
+	return planForkObservation(spec, p, o, now, false)
+}
+
+func planForkObservation(spec ForkSpec, p ForkProgress, o ForkObservation, now int64, selectedQueueBatch bool) ForkProgress {
 	for _, repo := range o.PrivateRepos {
 		if !slices.Contains(p.PrivateRepos, repo) {
 			p.PrivateRepos = append(p.PrivateRepos, repo)
@@ -441,6 +445,11 @@ func planFork(spec ForkSpec, p ForkProgress, o ForkObservation, now int64) ForkP
 	}
 	if pull := o.Objects["pull"]; pull != nil && pull["state"] == "closed" && pull["merged"] != true {
 		p.Phase, p.NextAttempt = "needs-decision", 0
+	}
+	// Only the selected batch can renew during collection. Its lease and
+	// deadline must be checked together in StartForkBatch, before scheduling.
+	if selectedQueueBatch && p.Validation != nil && p.Validation.State == "running" {
+		return p
 	}
 	if recoverForkValidation(&p, now) {
 		return p

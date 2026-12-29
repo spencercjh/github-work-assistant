@@ -20,6 +20,7 @@ type SyncBranchReplacement struct {
 
 // This configuration is operator-owned. GitHub comments and PR files never populate it.
 type RepositoryPolicy struct {
+	QueueApproval         *QueueApproval         `json:"queue_approval,omitempty"`
 	ResolveReviewThreads  bool                   `json:"resolve_review_threads,omitempty"`
 	ForkSyncMode          string                 `json:"fork_sync_mode,omitempty"`
 	SyncBranchReplacement *SyncBranchReplacement `json:"sync_branch_replacement,omitempty"`
@@ -35,6 +36,7 @@ type RepositoryPolicy struct {
 
 type RepositoryGuide struct {
 	ForkQueue             *ForkQueueConfig       `json:"fork_queue,omitempty"`
+	QueueApproval         *QueueApproval         `json:"queue_approval,omitempty"`
 	ResolveReviewThreads  bool                   `json:"resolve_review_threads,omitempty"`
 	ForkSyncMode          string                 `json:"fork_sync_mode,omitempty"`
 	SyncBranchReplacement *SyncBranchReplacement `json:"sync_branch_replacement,omitempty"`
@@ -67,7 +69,7 @@ func (p RepositoryPolicy) validate() error {
 	}
 	seen := map[string]bool{}
 	for _, action := range p.GitHubActions {
-		if !slices.Contains([]string{"comment", "review", "push", "open-pr", "edit-pr", "retarget-pr", "merge", "close"}, action) || seen[action] {
+		if !slices.Contains([]string{"comment", "review", "push", "open-pr", "edit-pr", "retarget-pr", "request-review", "merge", "close"}, action) || seen[action] {
 			return errors.New("github_actions contains an unknown or duplicate action")
 		}
 		seen[action] = true
@@ -77,6 +79,13 @@ func (p RepositoryPolicy) validate() error {
 	}
 	if p.ForkSyncMode != "" && (p.ForkSyncMode != adaptedBatches || p.Mode != "local-edit") {
 		return errors.New("fork_sync_mode must be empty or adapted-batches with local-edit")
+	}
+	if p.QueueApproval != nil {
+		if !p.QueueApproval.valid() || !seen["merge"] || p.ForkSyncMode != adaptedBatches {
+			return errors.New("queue_approval requires adapted-batches, merge, a branch, a coordinator and unique reviewers")
+		}
+	} else if seen["request-review"] {
+		return errors.New("request-review requires queue_approval")
 	}
 	if r := p.SyncBranchReplacement; r != nil {
 		if p.Mode != "local-edit" || !seen["push"] || communityReadOnly(p.Repo) || !validBranch(r.Branch) || !strings.HasPrefix(r.Branch, "ghraft/sync/") || !shaRE.MatchString(r.From) || !shaRE.MatchString(r.To) || r.From == r.To {
@@ -164,6 +173,7 @@ func (c Config) RepositoryGuide(repo string) (RepositoryGuide, error) {
 		g.TestCommands = p.TestCommands
 		g.ForkSyncMode = p.ForkSyncMode
 		g.ResolveReviewThreads = p.ResolveReviewThreads
+		g.QueueApproval = p.QueueApproval
 		g.SyncBranchReplacement = p.SyncBranchReplacement
 		g.SyncMergeResolution = p.SyncMergeResolution
 		g.GitHubActions = append([]string{}, p.GitHubActions...)

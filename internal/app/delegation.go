@@ -51,7 +51,9 @@ func (s *Service) RequestWork(ctx context.Context, eventID, requestID, reason st
 }
 
 type GitHubActionCheck struct {
-	ExpectedRemoteHead string `json:"expected_remote_head,omitempty"`
+	ExpectedBodyHash   string   `json:"expected_body_sha256,omitempty"`
+	Reviewers          []string `json:"reviewers,omitempty"`
+	ExpectedRemoteHead string   `json:"expected_remote_head,omitempty"`
 	GitHubActionInput
 	Repository     string   `json:"repository"`
 	Number         int      `json:"number"`
@@ -69,8 +71,10 @@ func (s *Service) CheckGitHubAction(ctx context.Context, in GitHubActionInput) (
 	if err := checkPRBodySize(in.Body); err != nil {
 		return result, err
 	}
-	if _, err := s.RefreshWorkContext(ctx, in.EventID); err != nil {
-		return result, err
+	if in.Action != "edit-provenance" {
+		if _, err := s.RefreshWorkContext(ctx, in.EventID); err != nil {
+			return result, err
+		}
 	}
 	operation := "write"
 	if in.Action == "review" {
@@ -100,13 +104,19 @@ func (s *Service) CheckGitHubAction(ctx context.Context, in GitHubActionInput) (
 		}
 		return s.checkForkAction(ctx, w, in)
 	}
+	if in.Action == "edit-provenance" {
+		if !slices.Contains(w.Guide.GitHubActions, "edit-pr") {
+			return result, ErrWorkDenied
+		}
+		return s.checkProvenanceEdit(ctx, w, in)
+	}
 	if !slices.Contains(w.Guide.GitHubActions, in.Action) {
 		return result, ErrWorkDenied
 	}
 	if w.Fork != nil {
 		return s.checkForkAction(ctx, w, in)
 	}
-	if in.Action == "retarget-pr" {
+	if in.Action == "retarget-pr" || in.Action == "request-review" || (w.Guide.QueueApproval != nil && in.Action == "merge") {
 		return result, ErrWorkDenied
 	}
 	var snapshot Snapshot

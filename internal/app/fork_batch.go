@@ -301,9 +301,20 @@ func (s *Store) StartForkBatch(ctx context.Context, f ForkSpec, expected, next F
 			}
 		}
 	}
-	// Collector refreshes must not create semantic revisions on every poll or
-	// overwrite a newer lease heartbeat.
-	if p.Validation != nil && next.Validation != nil && p.Validation.ID == next.Validation.ID && p.Validation.HeartbeatAt > next.Validation.HeartbeatAt {
+	// A queue scan can outlast the lease it read before the network calls.
+	// Heartbeats don't advance Revision. Decide recovery under the write lock
+	// using the current attempt, including its original deadline.
+	if version == "" && next.Queue != nil && p.Validation != nil && p.Validation.State == "running" {
+		if next.BatchID != p.BatchID || next.Round != p.Round || p.Validation.Round != p.Round ||
+			next.Validation == nil || next.Validation.ID != p.Validation.ID {
+			return ErrStaleWork
+		}
+		next.Validation = p.Validation
+		recoverForkValidation(&next, time.Now().Unix())
+		if next.QueueStale != "" {
+			next.NextAttempt = 0
+		}
+	} else if p.Validation != nil && next.Validation != nil && p.Validation.ID == next.Validation.ID && p.Validation.HeartbeatAt > next.Validation.HeartbeatAt {
 		next.Validation.HeartbeatAt = p.Validation.HeartbeatAt
 	}
 	syncQueueProjection(&next)
