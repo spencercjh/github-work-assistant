@@ -84,7 +84,7 @@ python3 "$SYNC" run --context-file "$PRIVATE_CONTEXT" --retry-stale record-work-
 
 网络错误、归属错误、取消及不明结果不自动重试。若外部写入或测试已发出但回执丢失，先核对原 PR、验证尝试或已保存报告，不能以再执行一次来判断是否成功。
 
-等待检查用 `waiting`。需要用户决定时，在原讨论用 `raft action prepare` 向 `guide.decision_maker` 发定向 `question:ask` 选择卡，在卡上写清建议和影响。用待答卡的完整消息 UUID 作为 `--report` 登记 `needs-decision`。文字提及无效，已有待答卡就复用，已答复就继续。只有验证和检查满足要求、仅等待人工审阅或合入时，才用 `changes-ready` 或 `needs-decision --review-only`。后者仍受原准备检查约束，不豁免 CI，也不自动解除暂停；后续批次通过队列检查后可以继续准备。
+等待检查用 `waiting`。需要用户决定时，先选定批次。若 `work-context` 有 `decision_card`，只在其 `target` 频道发一张卡，原样传入 `ref`，题目写明同步阻塞、批次和主题，不另发提醒。核对答复人和原卡后将批次、选择和卡片链接回写到 `reply_to`。没有此字段时在原讨论发卡。用 `raft action prepare` 向 `guide.decision_maker` 发定向 `question:ask` 选择卡，在卡上写清建议和影响。用待答卡的完整消息 UUID 作为 `--report` 登记 `needs-decision`。文字提及无效，已有待答卡就复用，已答复就继续。只有验证和检查满足要求、仅等待人工审阅或合入时，才用 `changes-ready` 或 `needs-decision --review-only`。后者仍受原准备检查约束，不豁免 CI，也不自动解除暂停；后续批次通过队列检查后可以继续准备。
 
 队首启用 `queue_approval` 和 `request-review` 时，先核实当前提交的独立批准和 CI。刷新并读取 `snapshot.objects["review-requests"]`，用 `check-github-action --action request-review` 检查权限。只在 `permitted=true` 时按返回名单发送。先用本人身份通过 `stamp pr review-request` 邀请 `stamp_reviewers`，重新检查后再补 GitHub 的 `reviewers`。每次发送、超时或重启后都先回读。队首只有在 `pending` 时才可登记仅等待人工审阅，`approved` 停止邀请，状态不明时通知负责人。详见 `docs/FORK-QUEUE.md`。
 

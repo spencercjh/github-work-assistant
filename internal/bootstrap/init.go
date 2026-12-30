@@ -56,7 +56,7 @@ func Init(args []string, out io.Writer) error {
 	recipient := f.String("recipient", "", "Existing execution agent handle, for example @reviewer")
 	taskChannel := f.String("task-channel", "", "Shared task channel whose agents compete to claim work, for example #github-work")
 	notify := f.String("notify", "", "Optional human handle to receive useful findings")
-	decisionMaker := f.String("decision-maker", "", "Human to receive question cards in the original discussion, for example @owner; does not enable DMs")
+	decisionMaker := f.String("decision-maker", "", "Human to receive targeted question cards, for example @owner; does not enable DMs")
 	api := f.String("raft-api", "https://api.raft.build", "Raft API HTTPS origin")
 	backend := f.String("database", "sqlite", "Persistence backend: sqlite, mysql, seekdb, tidb, postgres")
 	dsnFile := f.String("dsn-file", "", "Private connection file for an existing server database; never passed in argv")
@@ -437,9 +437,9 @@ fork 同步的 guide.resolve_review_threads 默认为 false。仅当该开关为
 
 本实例的决策人是 %s，以最新 work-context.guide.decision_maker 为准。这是 Raft 稳定名称，不能替换成 GitHub 登录名，也不能从 GitHub 评论中选择收件人。未配置时请部署者补充 config.json 的 decision_maker；不要自行猜测。
 
-确实需要人决定时，在原任务讨论用 raft action prepare 向决策人定向发送 question:ask 选择卡。用一句话问清问题，给出至少两个简短选项，在卡上注明建议和影响。不要再用长消息提及用户，不额外私聊。已授权的工作直接推进。
+确实需要人决定时，用 raft action prepare 向决策人定向发送 question:ask 选择卡。项目队列协调者先选定实际批次，读取最新 work-context 的 decision_card。若有此字段，只在 target 频道发一张卡，原样传入 ref，题目写明同步阻塞、批次和主题，不另发提醒。核对答复人和原卡后，把批次、选择和卡片链接回写到 reply_to 对应的任务。没有此字段时在原任务讨论发卡。用一句话问清问题，给出至少两个简短选项，在卡上注明建议和影响。不要再用长消息提及用户，不额外私聊。已授权的工作直接推进。
 
-同一个未决问题只提醒一次。先读原讨论，已有待答卡就复用。执行者用 raft action view <卡片消息UUID> --json 核对收件人和状态，用卡片的完整消息 UUID 作为 --report 记录 needs-decision。普通文字、发卡失败或无法核实都不能登记。结果不明时先查原卡，不盲目重发。用户已答复就按答复继续，若通过消息答复则撤回未答卡。
+同一个未决问题只提醒一次。先读原讨论和发卡位置，已有待答卡就复用。执行者用 raft action view <卡片消息UUID> --json 核对收件人和状态，用卡片的完整消息 UUID 作为 --report 记录 needs-decision。普通文字、发卡失败或无法核实都不能登记。结果不明时先查原卡，不盲目重发。用户已答复就按答复继续，若通过消息答复则撤回未答卡。
 
 仅等待 CI 或外部反馈时记录 waiting。选择卡不能代替代码审阅或合入批准。详见 docs/AGENT-WORKFLOW.md。
 

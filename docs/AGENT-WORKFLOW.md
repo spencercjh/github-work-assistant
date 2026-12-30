@@ -114,7 +114,21 @@ raft task claim --target '#github-work' --number "$TASK_NUMBER"
 
 从 `work-context.guide.decision_maker` 读取收件人。先读原讨论和已有报告。同一问题已有待答卡就复用。若用户已经答复，按答复继续，不要再次提问。用户通过消息答复时，用 `raft action withdraw --message "$CARD" --handled-by "$ANSWER"` 撤回未答卡。
 
-在原讨论发一张定向选择卡。用实际讨论和决策人替换示例值。卡片会直接提醒收件人，无需再发文字提及。用一句话提问，将建议和影响写在卡上，选项尽量短。
+项目队列的协调者先用实际的 `--batch` 和协调任务 `--task` 读取最新 `work-context`。如果返回 `decision_card`，只在其 `target` 频道发一张定向卡，原样传入 `ref`。卡片本身就是提醒，不再发第二条消息。先核对该频道已有的卡片和该批次记录，防止重发。以下示例假定上下文保存在 `context.json`，请按实际批次和问题填写。
+
+```bash
+target=$(jq -er '.decision_card.target' context.json) &&
+jq -en --slurpfile ctx context.json '
+  $ctx[0] | {type:"question:ask",to:.guide.decision_maker,ref:.decision_card.ref,
+    reason:"建议保留旧接口，避免中断尚未迁移的客户端。",
+    questions:[{id:"migration",kind:"single",text:"同步阻塞 · 第 3 批怎样处理旧接口？",
+      options:[{value:"keep",label:"暂时保留"},{value:"remove",label:"立即移除"}]}]}' |
+raft action prepare --target "$target"
+```
+
+助手只接受当前协调者发给指定决策人的卡片，按服务器、频道、协调任务、维护规则、批次和轮次核对 `ref`。换批或重建后重新读取上下文。收到答复后，发卡人用 `raft action view "$CARD" --json` 核对原卡、`metadata.action.ref`、答复人及选择。如用户在消息中明确答复，核对消息作者和对应问题。用 `raft task reply` 在 `decision_card.reply_to` 指向的协调任务记录批次、选择和卡片链接（频道名后接空格和 `msg=卡片短ID`），再继续执行。旧版任务讨论使用相应的线程回复命令。
+
+没有 `decision_card` 时在原讨论发一张定向选择卡。用实际讨论和决策人替换示例值。卡片会直接提醒收件人，无需再发文字提及。用一句话提问，将建议和影响写在卡上，选项尽量短。
 
 ```bash
 raft action prepare --target '#project:#7' <<'CARD'
@@ -124,7 +138,7 @@ CARD
 
 把发卡回执里的完整消息 UUID 作为 `record-work-result --outcome needs-decision --report "$CARD"` 的报告编号。`--review-only` 也执行此检查。卡片不能替代 PR 邀审和合入批准。
 
-必须在发卡执行者的环境中运行，使用支持 `raft action view "$CARD" --json` 的 CLI。助手核对服务器、讨论、收件人、待答状态，以及至少一道必答单选或多选题和两个不同的选项。共享任务还会回查原讨论的消息作者，不推进已读进度。非共享模式使用已关联任务的原消息线程，私聊卡片省略 `to`，会话对象须是指定用户。
+必须在发卡执行者的环境中运行，使用支持 `raft action view "$CARD" --json` 的 CLI。助手核对服务器、讨论、收件人、待答状态，以及至少一道必答单选或多选题和两个不同的选项。共享任务还会回查发卡位置的消息作者，不推进已读进度。非共享模式使用已关联任务的原消息线程，私聊卡片省略 `to`，会话对象须是指定用户。
 
 普通文字、发给所有人的卡、已答复或已撤回的卡、发卡失败和无法核实的结果都不能登记。遇到超时先查原卡及用户回复，不要盲目重发。默认有效期为 24 小时。预计等待更久时可设置 `expiresInMinutes`。卡片过期后先核实是否已答复，仍需重新提问时先撤回原卡。无法以发卡身份读取时，回到该执行者的命令行登记。不要改用 `waiting` 绕过检查。
 

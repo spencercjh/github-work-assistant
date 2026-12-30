@@ -32,6 +32,7 @@ type projectAPI struct {
 	requests                 map[string]string
 	sends                    map[string]string
 	reportTask, reportAuthor string
+	channelCard              bool
 	missingChannel           string
 	lostSend                 bool
 	lostTarget               string
@@ -123,6 +124,13 @@ func (a *projectAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		target := (TaskDispatch{Channel: task.Channel, Number: task.Number, MessageID: task.MessageID, ConversationAnchored: task.ConversationAnchored}).target()
+		if a.channelCard {
+			target = task.Channel
+			if r.URL.Query().Get("around") != fixtureReport {
+				w.WriteHeader(400)
+				return
+			}
+		}
 		if r.URL.Query().Get("consume") != "false" || r.URL.Query().Get("channel") != target {
 			w.WriteHeader(400)
 			return
