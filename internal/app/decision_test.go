@@ -251,3 +251,81 @@ func TestWaitingDoesNotRequireDecisionOrHistoryAccess(t *testing.T) {
 		t.Fatal("waiting result was not preserved")
 	}
 }
+
+func TestQueueChannelDecision(t *testing.T) {
+	s, _, _, after := newQueueFixture(t)
+	s.Config.Forks[0].Channel = "#github-work"
+	s.Config.DecisionMaker = "@owner"
+	api := newProjectAPI(t, s)
+	api.reportTask, api.reportAuthor, api.channelCard = fixtureTask, "worker", true
+	appendQueue(t, s, after)
+	in, w := queueInput(t, s)
+	route := w.DecisionCard
+	if route == nil || route.Target != "#github-work" || route.ReplyTo != w.Discussion.target() || !strings.HasPrefix(route.Ref, "sync-") {
+		t.Fatalf("missing channel decision route: %+v", route)
+	}
+	decisionCLI(t, route.Target)
+	raw := os.Getenv("TEST_CARD")
+	card := strings.Replace(raw, `"action":{`, `"action":{"ref":"`+route.Ref+`",`, 1)
+	report := WorkResult{WorkInput: in, ReportID: fixtureReport, Outcome: "needs-decision", Summary: "Decide which API to keep."}
+	for name, bad := range map[string]string{
+		"missing reference":       raw,
+		"other batch":             strings.Replace(card, route.Ref, "another", 1),
+		"wrong channel":           strings.Replace(card, route.Target, "#another", 1),
+		"task instead of channel": strings.Replace(card, route.Target, route.ReplyTo, 1),
+		"wrong recipient":         strings.Replace(card, `"handle":"owner"`, `"handle":"other"`, 1),
+		"answered":                strings.Replace(card, `"open":true`, `"open":false`, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("TEST_CARD", bad)
+			if err := s.RecordWorkResult(t.Context(), report); err == nil {
+				t.Fatal("accepted unrelated channel card")
+			}
+		})
+	}
+	t.Setenv("TEST_CARD", card)
+	api.reportAuthor = "another"
+	if err := s.RecordWorkResult(t.Context(), report); err == nil {
+		t.Fatal("wrong author accepted")
+	}
+	api.reportAuthor = "worker"
+	if err := s.RecordWorkResult(t.Context(), report); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := s.WorkContextFor(t.Context(), in.EventID, w.Fork.BatchID, in.TaskID)
+	if err != nil || saved.DecisionCard == nil || *saved.DecisionCard != *route || saved.Fork.Phase != "needs-decision" || saved.Fork.WorkStatus == nil || saved.Fork.WorkStatus.Result.ReportID != fixtureReport {
+		t.Fatal("lost card or original task association", err)
+	}
+	for _, field := range []*string{&w.Fork.BatchID, &w.Fork.Round, &w.Discussion.MessageID} {
+		old := *field
+		*field = hash([]byte(old))
+		if field == &w.Discussion.MessageID {
+			*field = fixtureReport
+		}
+		changed := s.Config.decisionCardRoute(w)
+		if changed == nil || changed.Ref == route.Ref {
+			t.Fatal("reference reused across scopes")
+		}
+		*field = old
+	}
+}
+
+func TestQueueCardFollowsBatchSelection(t *testing.T) {
+	s, q, _, after := newQueueFixtureMode(t, false)
+	s.Config.Forks[0].Channel = "#github-work"
+	s.Config.DecisionMaker = "@owner"
+	newProjectAPI(t, s)
+	appendQueue(t, s, after)
+	first := publishQueue(t, s, q)
+	pr := prDiscussionItem(t, s, first)
+	appendQueue(t, s, "")
+	in, second := queueInput(t, s)
+	one, err := s.WorkContextFor(t.Context(), in.EventID, first.BatchID, in.TaskID)
+	if err != nil || one.DecisionCard == nil || second.DecisionCard == nil || one.DecisionCard.Ref == second.DecisionCard.Ref {
+		t.Fatal("wrong batch route", err)
+	}
+	participant, err := s.WorkContextFor(t.Context(), in.EventID, first.BatchID, pr.Task.MessageID)
+	if err != nil || participant.DecisionCard != nil {
+		t.Fatal("review item received coordination route", err)
+	}
+}

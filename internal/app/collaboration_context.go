@@ -12,6 +12,9 @@ import (
 func (s *Service) WorkContextFor(ctx context.Context, event, batch, task string) (w WorkContext, err error) {
 	defer func() {
 		if err == nil && s.Config.Project(w.Event.Key) && task != "" {
+			if w.Discussion == nil || task != w.Discussion.MessageID {
+				w.DecisionCard = nil
+			}
 			w.Task = nil
 			if item := w.Collaboration.item(task); item != nil {
 				if item.PRDiscussion && (w.Fork == nil || w.Fork.PR != item.PR) {
@@ -67,6 +70,7 @@ func (s *Service) WorkContextFor(ctx context.Context, event, batch, task string)
 	w.Fork = &p
 	spec, _ := s.Config.Fork(w.Event.Key)
 	w.Snapshot = forkSnapshot(spec, p, b.Observation)
+	w.DecisionCard = s.Config.decisionCardRoute(w)
 	w.Collaboration, err = s.readCollaboration(ctx, w)
 	return w, err
 }

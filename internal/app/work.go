@@ -17,6 +17,7 @@ type TaskLink struct {
 	GuideVersion    string `json:"guide_version"`
 }
 type WorkContext struct {
+	DecisionCard   *DecisionCardRoute `json:"decision_card,omitempty"`
 	Collaboration  *ForkCollaboration `json:"collaboration,omitempty"`
 	CurrentEventID string             `json:"current_event_id"`
 	Fork           *ForkProgress      `json:"fork,omitempty"`
@@ -127,6 +128,7 @@ func (s *Service) WorkContext(ctx context.Context, id string) (WorkContext, erro
 	}
 	w.TaskAuthority = "Raft; task link and reports are agent-provided references. Read live Raft task state before creating, claiming or resuming work."
 
+	w.DecisionCard = s.Config.decisionCardRoute(w)
 	w.History, err = s.Store.History(ctx, w.Event.Key)
 	if err != nil {
 		return w, err

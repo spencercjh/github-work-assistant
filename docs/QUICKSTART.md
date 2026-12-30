@@ -51,7 +51,7 @@ state/my-assistant/run doctor
 
 需要独立 MySQL 容器时，将 `--database sqlite` 改为 `--database mysql --db-port 13307`，并在 `migrate` 前执行 `docker compose -f state/my-assistant/database.yml up -d --wait`。已有数据库使用 `--database postgres --dsn-file /private/path/database-dsn` 等组合，程序不会创建数据库服务。
 
-`--decision-maker` 必填，使用需要做决策的人的 Raft 稳定名称，例如 `@owner`，不能用 GitHub 登录名代替。共享模式会检查此人已加入工作频道。执行者只在需要决策时于原讨论向此人定向发选择卡；此配置不启用私聊。需要额外私聊时才添加可选的 `--notify @owner`。
+`--decision-maker` 必填，使用需要做决策的人的 Raft 稳定名称，例如 `@owner`，不能用 GitHub 登录名代替。共享模式会检查此人已加入工作频道。执行者只在需要决策时按[决策请求规则](AGENT-WORKFLOW.md#需要用户决策时)向此人定向发选择卡；此配置不启用私聊。需要额外私聊时才添加可选的 `--notify @owner`。
 
 `--watch 'owner/repo#123,owner/other#456'` 可增加固定关注对象。`--raft-api` 仅用于指定其他 Raft HTTPS API 入口；程序拒绝重定向。不要把 token 放在命令参数、环境变量值或聊天中。
 
